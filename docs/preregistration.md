@@ -102,3 +102,51 @@ Evaluation is conducted on the **untouched 25% holdout set**:
 3. **STOP (Conclude No Plausible Retail Edge)**:
    - No strategy achieves positive net-of-fee, net-of-slippage, net-of-latency edge in the untouched holdout set (all 95% CIs straddle or lie below zero after realistic costs), **OR** required sample size $N_{\text{req}}$ to confirm the detected edge exceeds 6 months of realistic trading, **OR** measured VPS RTT exceeds Polymarket repricing half-life across all tested regions.
    - Stopping is a **successful, capital-preserving research outcome**.
+
+---
+
+## Amendments
+
+| ID | UTC Date | Git Tag / Ref | Change | Reason |
+|---|---|---|---|---|
+| Amendment 1 | 2026-12-16 | `prereg-v1.1` (follows `1f82642`) | Added `EXTEND` inconclusive outcome; designated single primary confirmatory hypothesis (Module F BTC 15m executable taker) and single `GO` CI criterion; added Christmas/New Year holiday & volatility regime reporting; fixed mechanical data-quality exclusion rules; mandated executable-price profitability evaluation; added `docs/verification.md`. | Eliminate post-hoc decision ambiguity, prevent underpowered premature `STOP` calls, prevent mid-price profitability bias, and guard against generalizing holiday-regime anomalies before any analysis begins. |
+
+*(Note: `prereg-v1.1` is an annotated Git tag pointing directly to the frozen commit hash of this amendment; because a SHA-1 commit hash depends on file bytes, run `git rev-parse prereg-v1.1` to verify the exact frozen hash.)*
+
+### Amendment 1 — 2026-12-16 (before any analysis)
+
+No exploratory or confirmatory analysis has been executed prior to this amendment. The following six rules bind all subsequent analysis and reporting:
+
+1. **New Outcome: `EXTEND` (Inconclusive)** *(amends Section 4)*:
+   - If the untouched holdout is too small to separate net edge from zero — specifically, if the market-clustered 95% confidence interval of net edge includes **both** `0` and the break-even-relevant effect size, **or** realized effective independent sample size $N_{\text{eff}} < N_{\text{req}}$ from Module J — the decision is **`EXTEND`**, **not** `STOP`.
+   - **Required Action**: Continue recording and re-evaluate once on a **new** untouched holdout window. The previous holdout is permanently marked **consumed/contaminated** and must be reported separately as such (never pooled into a fresh untouched holdout test).
+   - **`STOP`** is valid **only** when (a) the 95% CI is both narrow enough to rule out a practically meaningful edge and non-positive, **or** (b) structural fees, book-walk slippage, or measured RTT latency make any edge structurally impossible regardless of sample size.
+
+2. **Single Primary Confirmatory Hypothesis & Single `GO` Criterion** *(amends Sections 3 & 4)*:
+   - **Primary Confirmatory Hypothesis** (the *only* hypothesis that can trigger `GO`): **Module F fair-value benchmark on BTC 15m Up/Down markets using taker execution at the executable ask/bid price, net of recorded API fees and book-walk slippage.**
+   - **Single Statistical Criterion for `GO`** (replaces the earlier "Sharpe or edge or $p_{\text{adj}}$" wording in Section 4): on the untouched holdout, the **lower bound of the market-clustered 95% confidence interval of net edge per dollar risked must be $> 0$** (in addition to meeting the discovery-consistency and capacity requirements).
+   - **Exploratory Status of All Other Modules**: Modules A, E, H, I, and any other assets or market horizons are strictly **exploratory**. They must be reported in full with **Bonferroni correction across the total count of exploratory tests** conducted, and **cannot trigger `GO` alone** — at most they may support `PIVOT` or a newly pre-registered follow-up study.
+
+3. **Holiday / Regime Caveat**:
+   - The recording period overlaps the Christmas and New Year holiday weeks, which typically exhibit abnormal liquidity, spreads, and volatility.
+   - Every analysis module MUST report results in three ways:
+     - **(a) Overall** (entire evaluation period);
+     - **(b) Non-holiday subset** excluding **Dec 24–26** and **Dec 31–Jan 2** (UTC);
+     - **(c) By volatility regime**, stratified into **terciles of realized BTC volatility**.
+   - Results from this recording window **must not be generalized to normal market periods** without additional out-of-holiday data.
+
+4. **Mechanical Data-Quality Exclusion Rules** *(fixed now, applied mechanically, logged)*:
+   - A market window (`condition_id`) is excluded from a module's calculation **if and only if** any of the following holds:
+     1. Any feed required by that module has a recorded gap $> 5\text{ s}$ inside the market window;
+     2. Local clock drift exceeded $100\text{ ms}$ during the market window;
+     3. The order book was unsynchronized at the decision timestamp;
+     4. The final resolution outcome could not be verified against the recorded oracle/proxy.
+   - Report the exact count and percentage of excluded windows per module. **No other exclusions are permitted.**
+
+5. **Executable-Price Profitability Rule**:
+   - Module F may compare model probabilities against Polymarket **mid-price** solely for the informational forecast-skill question (*"does the model add statistical information beyond the market price?"*).
+   - **ALL profitability, edge, Sharpe, and break-even claims** MUST be computed exclusively at **executable prices** (best ask and higher levels when buying, best bid and lower levels when selling) incorporating full **book-walk slippage**, the **recorded API fee schedule** at that timestamp, and the **measured latency delay**.
+
+6. **Post-Hoc Governance & Verification Requirement**:
+   - Manual primary-source verification items are tracked in [docs/verification.md](verification.md) and must be confirmed by the researcher before relying on fee/oracle assumptions.
+   - Any further change to hypotheses, exclusion rules, metrics, or thresholds after the first analysis script is executed MUST be appended as a new numbered amendment with a written reason and MUST be explicitly flagged as **`POST-HOC`**.
