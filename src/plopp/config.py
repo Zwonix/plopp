@@ -46,6 +46,22 @@ class StorageConfig(BaseModel):
     compression: str = "zstd"
 
 
+class DashboardThresholds(BaseModel):
+    warn_uptime_pct: float = 99.0
+    error_uptime_pct: float = 95.0
+    warn_drift_ms: float = 50.0
+    error_drift_ms: float = 100.0
+    warn_gap_seconds: float = 5.0
+    warn_stale_seconds: float = 20.0
+    error_stale_seconds: float = 60.0
+    warn_disk_pct: float = 80.0
+    error_disk_pct: float = 90.0
+    target_days: int = 28
+    min_days: int = 21
+    holdout_ratio: float = 0.75
+    power_target_markets: int = 400
+
+
 class TelemetryConfig(BaseModel):
     clock_drift_poll_seconds: float = 60.0
     clock_drift_warn_ms: float = 50.0
@@ -57,6 +73,8 @@ class TelemetryConfig(BaseModel):
     outage_alert_seconds: float = 30.0
     dashboard_host: str = "127.0.0.1"
     dashboard_port: int = 8787
+    dashboard_auth_token: str = ""
+    dashboard_thresholds: DashboardThresholds = Field(default_factory=DashboardThresholds)
 
 
 class AlertsConfig(BaseModel):

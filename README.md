@@ -59,7 +59,24 @@ Short live smoke test (e.g., 60 seconds):
 ```
 While running, open the live quality dashboard at `http://127.0.0.1:8787`.
 
-### 5. Inspect Data Quality, Replay & Backups
+### 5. Dashboard (Live, Historical & Demo Mode)
+
+![Plopp Dashboard](docs/screenshots/dashboard-desktop.png)
+
+The read-only web dashboard defaults to plain Swedish (with an instant `SV / EN` toggle), dark/light theme, `Enkel / Avancerat` view modes, and an interactive `?` glossary:
+
+```powershell
+# Start recorder + live dashboard (http://127.0.0.1:8787)
+python run_plopp.py
+
+# View previously recorded data offline (no recorder needed)
+.\.venv\Scripts\python.exe -m plopp.cli dashboard
+
+# Preview the UI with synthetic demo data
+.\.venv\Scripts\python.exe -m plopp.cli dashboard --demo --port 18788
+```
+
+### 6. Inspect Data Quality, Replay & Backups
 ```powershell
 # Print CLI data-quality report
 .\.venv\Scripts\python.exe -m plopp.cli quality-report
@@ -73,7 +90,7 @@ While running, open the live quality dashboard at `http://127.0.0.1:8787`.
 
 ---
 
-## Docker & VPS Deployment (Region Latency Comparison)
+## Docker & VPS Deployment (Region Latency Comparison & Safe Remote Access)
 
 Deploy on a Linux VPS (e.g., Frankfurt `eu-central-fra`, London `eu-west-lon`, Dublin `eu-west-dub`, Ashburn `us-east-iad`):
 
@@ -87,10 +104,16 @@ Deploy on a Linux VPS (e.g., Frankfurt `eu-central-fra`, London `eu-west-lon`, D
    docker compose up -d --build
    docker compose logs -f recorder
    ```
-4. Compare measured `endpoint_rtt_ms` across VPS regions in `data/metadata.sqlite` (`latency_probes` table) or via `plopp quality-report` to see Polymarket CLOB vs Binance REST round-trip latencies from each location.
+4. **Access the dashboard safely via SSH tunnel** (recommended — keep `dashboard_host` bound to `127.0.0.1` instead of exposing port `8787` publicly):
+   ```bash
+   ssh -N -L 8787:127.0.0.1:8787 user@your-vps
+   ```
+   Then open `http://127.0.0.1:8787` locally. If you must expose it behind a reverse proxy, set `PLOPP_TELEMETRY__DASHBOARD_AUTH_TOKEN` in `.env` to require Bearer/Basic authentication on all UI and API routes (leaving `/health` open for uptime monitors).
+5. Compare measured `endpoint_rtt_ms` across VPS regions in `data/metadata.sqlite` (`latency_probes` table) or via `plopp quality-report` to see Polymarket CLOB vs Binance REST round-trip latencies from each location.
 
 ---
 
 ## Documentation
-- [Pre-Registration Protocol](docs/preregistration.md)
+- [Pre-Registration Protocol (prereg-v1.1)](docs/preregistration.md)
+- [Primary-Source Verification Checklist](docs/verification.md)
 - [Data Dictionary & Schemas](docs/data_dictionary.md)

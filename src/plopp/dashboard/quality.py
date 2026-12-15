@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime as dt
+import hmac
 import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -14,22 +17,47 @@ from rich.console import Console
 from rich.table import Table
 
 from plopp.config import AppConfig
+from plopp.dashboard.analytics import (
+    build_calendar_progress,
+    build_feed_health_cards,
+    build_plain_event_feed,
+    compute_data_growth,
+    compute_latency_detail,
+    compute_quality_and_power,
+    downsample_series,
+    evaluate_system_status,
+)
 from plopp.telemetry.alerts import check_disk_usage
 
 if TYPE_CHECKING:
+    from plopp.dashboard.demo import DemoDataGenerator
     from plopp.dashboard.live_state import LiveStateHub
 
 _STATIC_DIR = Path(__file__).parent / "static"
 _ALLOWED_STATIC = {
     "styles.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
+    "vendor/chart.umd.min.js": "application/javascript; charset=utf-8",
 }
+
+_GROWTH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 def _dir_size_bytes(path: Path) -> int:
     if not path.exists():
         return 0
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+def _cached_data_growth(raw_dir: Path, free_bytes: int) -> dict[str, Any]:
+    key = str(raw_dir.resolve())
+    now_m = time.monotonic()
+    cached = _GROWTH_CACHE.get(key)
+    if cached is not None and (now_m - cached[0]) < 15.0:
+        return cached[1]
+    res = compute_data_growth(raw_dir, free_bytes)
+    _GROWTH_CACHE[key] = (now_m, res)
+    return res
 
 
 def collect_quality_metrics(
@@ -71,6 +99,7 @@ def collect_quality_metrics(
     drift_stats: dict[str, Any] = {}
     clock_drift_history: list[dict[str, Any]] = []
     latency_stats: list[dict[str, Any]] = []
+    latency_detail: list[dict[str, Any]] = []
     market_summary: dict[str, int] = {"total": 0, "resolved": 0, "active": 0}
     markets_list: list[dict[str, Any]] = []
     fee_snapshot_count = 0
@@ -125,7 +154,7 @@ def collect_quality_metrics(
                 SELECT id, recv_ts_ns, feed, stream, reason, expected_seq, actual_seq, gap_duration_ms, details
                 FROM gap_events
                 ORDER BY id DESC
-                LIMIT 100
+                LIMIT 200
                 """
             ).fetchall():
                 gap_events_recent.append(dict(r))
@@ -149,7 +178,9 @@ def collect_quality_metrics(
                 LIMIT 120
                 """
             ).fetchall()
-            clock_drift_history = [dict(r) for r in reversed(cd_hist_rows)]
+            clock_drift_history = downsample_series(
+                [dict(r) for r in reversed(cd_hist_rows)], 60, "offset_ms"
+            )
 
             for r in conn.execute(
                 """
@@ -164,6 +195,8 @@ def collect_quality_metrics(
                 """
             ).fetchall():
                 latency_stats.append(dict(r))
+
+            latency_detail = compute_latency_detail(conn)
 
             m_row = conn.execute(
                 """
@@ -188,7 +221,7 @@ def collect_quality_metrics(
                        resolution_status, winning_outcome, discovered_ts_ns, resolved_ts_ns
                 FROM markets
                 ORDER BY COALESCE(end_date, '') DESC, discovered_ts_ns DESC
-                LIMIT 100
+                LIMIT 500
                 """
             ).fetchall():
                 markets_list.append(dict(r))
@@ -221,23 +254,93 @@ def collect_quality_metrics(
         finally:
             conn.close()
 
+    mode = "live" if live_state is not None else "historical"
     live_snapshot = live_state.snapshot() if live_state is not None else None
+    if live_snapshot and live_snapshot.get("price_history"):
+        live_snapshot["price_history"] = downsample_series(
+            live_snapshot["price_history"], 180, "btc_mid"
+        )
+
+    now_ns = time.time_ns()
+    thresholds = config.telemetry.dashboard_thresholds
+    disk_dict = {
+        "used_percent": round(disk.used_percent, 2),
+        "free_gb": round(disk.free_bytes / (1024**3), 2),
+        "raw_data_mb": round(raw_bytes / (1024**2), 3),
+        "parquet_file_count": len(parquet_files),
+        "partitions": table_counts,
+        "partitions_detail": partitions_detail,
+    }
+
+    # Prefer live feed stats when evaluating live banner
+    banner_feeds = (
+        [
+            {
+                **lf,
+                "uptime_pct": next(
+                    (f.get("uptime_pct") for f in feeds if f["feed"] == lf["feed"]),
+                    100.0 if lf.get("connected") else 0.0,
+                ),
+            }
+            for lf in live_snapshot["feeds"]
+        ]
+        if live_snapshot and live_snapshot.get("feeds")
+        else feeds
+    )
+    banner = evaluate_system_status(
+        feeds=banner_feeds,
+        recent_gaps=gap_events_recent,
+        latest_drift_ms=latest_drift.get("offset_ms") if latest_drift else None,
+        disk_used_pct=disk_dict["used_percent"],
+        thresholds=thresholds,
+        mode=mode,
+        now_ns=now_ns,
+    )
+    progress = build_calendar_progress(
+        raw_dir=config.raw_data_dir,
+        markets_list=markets_list,
+        gap_events=gap_events_recent,
+        thresholds=thresholds,
+    )
+    collected = compute_quality_and_power(
+        markets_list=markets_list,
+        gap_events=gap_events_recent,
+        clock_drift_history=clock_drift_history,
+        thresholds=thresholds,
+    )
+    feed_cards = build_feed_health_cards(
+        feeds=feeds,
+        live=live_snapshot,
+        latest_drift=latest_drift,
+        disk=disk_dict,
+        backup_dir=config.backup_dir,
+        thresholds=thresholds,
+        mode=mode,
+        now_ns=now_ns,
+    )
+    data_growth = _cached_data_growth(config.raw_data_dir, disk.free_bytes)
+    plain_events = build_plain_event_feed(
+        markets_list=markets_list,
+        gap_events=gap_events_recent,
+        live_events=(live_snapshot or {}).get("recent_events", []),
+    )
 
     return {
-        "mode": "live" if live_state is not None else "historical",
+        "mode": mode,
         "region": config.region,
         "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "disk": {
-            "used_percent": round(disk.used_percent, 2),
-            "free_gb": round(disk.free_bytes / (1024**3), 2),
-            "raw_data_mb": round(raw_bytes / (1024**2), 3),
-            "parquet_file_count": len(parquet_files),
-            "partitions": table_counts,
-            "partitions_detail": partitions_detail,
-        },
+        "thresholds": thresholds.model_dump(),
+        "banner": banner,
+        "progress": progress,
+        "feed_cards": feed_cards,
+        "latency_detail": latency_detail,
+        "data_growth": data_growth,
+        "collected": collected,
+        "plain_events": plain_events,
+        "disk": disk_dict,
         "feeds": feeds,
         "gaps": gaps_summary,
-        "gap_events_recent": gap_events_recent,
+        "gap_events_recent": gap_events_recent[:100],
         "clock_drift": {
             "latest": latest_drift,
             "stats": drift_stats,
@@ -245,7 +348,7 @@ def collect_quality_metrics(
         },
         "latency_probes": latency_stats,
         "markets": market_summary,
-        "markets_list": markets_list,
+        "markets_list": markets_list[:100],
         "fee_snapshots": fee_snapshot_count,
         "fee_snapshots_list": fee_snapshots_list,
         "runs": runs,
@@ -313,12 +416,47 @@ def print_quality_report(config: AppConfig) -> None:
         console.print(gap_tbl)
 
 
+def _check_auth_token(request: web.Request, expected_token: str) -> bool:
+    if not expected_token:
+        return True
+    q_tok = request.query.get("token", "")
+    if q_tok and hmac.compare_digest(q_tok, expected_token):
+        return True
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        return hmac.compare_digest(auth[7:].strip(), expected_token)
+    if auth.startswith("Basic "):
+        try:
+            decoded = base64.b64decode(auth[6:].strip()).decode("utf-8")
+            _, _, pwd = decoded.partition(":")
+            candidate = pwd if ":" in decoded else decoded
+            return hmac.compare_digest(candidate, expected_token)
+        except Exception:
+            return False
+    return False
+
+
 def create_dashboard_app(
     config: AppConfig,
     live_state: LiveStateHub | None = None,
+    demo_generator: DemoDataGenerator | None = None,
 ) -> web.Application:
-    """Create the aiohttp dashboard web application with REST + SSE endpoints."""
-    app = web.Application()
+    """Create the read-only aiohttp dashboard web application with REST + SSE endpoints."""
+
+    @web.middleware
+    async def auth_middleware(request: web.Request, handler):
+        if request.path == "/health":
+            return await handler(request)
+        token = config.telemetry.dashboard_auth_token
+        if token and not _check_auth_token(request, token):
+            return web.Response(
+                status=401,
+                text="Unauthorized",
+                headers={"WWW-Authenticate": 'Basic realm="Plopp Dashboard"'},
+            )
+        return await handler(request)
+
+    app = web.Application(middlewares=[auth_middleware])
     shutdown_event = asyncio.Event()
     active_streams: set[web.StreamResponse] = set()
 
@@ -332,18 +470,42 @@ def create_dashboard_app(
 
     app.on_shutdown.append(on_shutdown)
 
+    def _current_snapshot_sync() -> dict[str, Any]:
+        if demo_generator is not None:
+            return demo_generator.snapshot()
+        return collect_quality_metrics(config, live_state)
+
     async def handle_health(_: web.Request) -> web.Response:
+        payload = await asyncio.to_thread(_current_snapshot_sync)
+        banner = payload.get("banner", {})
+        level = banner.get("level", "ok")
+        status_code = 503 if payload.get("mode") == "live" and level == "error" else 200
         return web.json_response(
             {
-                "status": "ok",
+                "status": level,
+                "code": status_code,
                 "region": config.region,
-                "mode": "live" if live_state is not None else "historical",
-            }
+                "mode": payload.get("mode"),
+                "uptime_24h_pct": banner.get("uptime_24h_pct"),
+            },
+            status=status_code,
         )
 
     async def handle_api_status(_: web.Request) -> web.Response:
-        payload = await asyncio.to_thread(collect_quality_metrics, config, live_state)
+        payload = await asyncio.to_thread(_current_snapshot_sync)
         return web.json_response(payload)
+
+    async def handle_api_incidents(request: web.Request) -> web.Response:
+        window = request.query.get("window", "24h")
+        hours = 168 if window == "7d" else 24
+        cutoff_ns = time.time_ns() - hours * 3600 * 1_000_000_000
+        payload = await asyncio.to_thread(_current_snapshot_sync)
+        events = [
+            e
+            for e in payload.get("gap_events_recent", [])
+            if int(e["recv_ts_ns"]) >= cutoff_ns
+        ]
+        return web.json_response({"window": window, "events": events})
 
     async def handle_api_stream(request: web.Request) -> web.StreamResponse:
         resp = web.StreamResponse(
@@ -357,21 +519,32 @@ def create_dashboard_app(
         )
         await resp.prepare(request)
         active_streams.add(resp)
-        interval = 0.5 if live_state is not None else 5.0
+        is_fast = demo_generator is not None or live_state is not None
+        interval = 1.0 if is_fast else 5.0
         cached_base: dict[str, Any] | None = None
         last_db_refresh = 0.0
         loop = asyncio.get_running_loop()
+
         try:
             while not shutdown_event.is_set():
-                now_m = loop.time()
-                if cached_base is None or (now_m - last_db_refresh) >= 5.0:
-                    cached_base = await asyncio.to_thread(collect_quality_metrics, config, None)
-                    last_db_refresh = now_m
-                payload = dict(cached_base)
-                if live_state is not None:
-                    payload["mode"] = "live"
-                    payload["live"] = live_state.snapshot()
-                payload["generated_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                if demo_generator is not None:
+                    payload = await asyncio.to_thread(demo_generator.snapshot)
+                elif live_state is not None:
+                    now_m = loop.time()
+                    if cached_base is None or (now_m - last_db_refresh) >= 5.0:
+                        cached_base = await asyncio.to_thread(collect_quality_metrics, config, live_state)
+                        last_db_refresh = now_m
+                    payload = dict(cached_base)
+                    live_snap = live_state.snapshot()
+                    if live_snap.get("price_history"):
+                        live_snap["price_history"] = downsample_series(
+                            live_snap["price_history"], 180, "btc_mid"
+                        )
+                    payload["live"] = live_snap
+                    payload["generated_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                else:
+                    payload = await asyncio.to_thread(collect_quality_metrics, config, None)
+
                 frame = f"data: {json.dumps(payload)}\n\n".encode("utf-8")
                 await resp.write(frame)
                 try:
@@ -407,7 +580,8 @@ def create_dashboard_app(
 
     app.router.add_get("/health", handle_health)
     app.router.add_get("/api/status", handle_api_status)
+    app.router.add_get("/api/incidents", handle_api_incidents)
     app.router.add_get("/api/stream", handle_api_stream)
-    app.router.add_get("/static/{filename}", handle_static)
+    app.router.add_get("/static/{filename:.+}", handle_static)
     app.router.add_get("/", handle_index)
     return app

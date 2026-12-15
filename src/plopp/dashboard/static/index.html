@@ -1,270 +1,389 @@
 <!doctype html>
-<html lang="en">
+<html lang="sv" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>PLOPP · Live Microstructure</title>
+  <title>PLOPP · Övervakning</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
   <header class="topbar">
-    <div class="topbar-left">
-      <div class="brand">
-        <span id="live-beacon" class="beacon"></span>
-        <span class="brand-name">PLOPP</span>
-        <span class="chip chip-dim">READ-ONLY</span>
-      </div>
-      <div class="ticker-strip mono">
-        <span class="ticker-item">
-          <span class="lbl">BTC</span>
-          <strong id="top-btc" class="val">--</strong>
-        </span>
-        <span class="sep"></span>
-        <span class="ticker-item">
-          <span class="lbl">STRIKE</span>
-          <strong id="top-strike" class="val">--</strong>
-        </span>
-        <span id="top-basis" class="chip chip-dim">--</span>
-      </div>
+    <div class="topbar-brand">
+      <span class="brand-dot" id="conn-dot" aria-hidden="true"></span>
+      <span class="brand-name">PLOPP</span>
+      <span class="pill pill-muted" id="mode-pill" data-i18n="readonly_badge">LÄSLÄGE</span>
+      <span class="pill pill-warn hidden" id="reconnect-pill" data-i18n="reconnecting">Återansluter...</span>
     </div>
 
-    <div class="topbar-center">
-      <div class="ring-timer" title="Active 15m window countdown">
-        <svg class="ring-svg" viewBox="0 0 36 36">
-          <circle class="ring-track" cx="18" cy="18" r="15"></circle>
-          <circle id="ring-progress" class="ring-fill" cx="18" cy="18" r="15" stroke-dasharray="94.25" stroke-dashoffset="0"></circle>
-        </svg>
-        <span id="top-countdown" class="mono ring-text">--:--</span>
+    <div class="topbar-controls">
+      <div class="seg" role="group" aria-label="View mode">
+        <button class="seg-btn active" id="btn-simple" data-mode="simple" data-i18n="simple">Enkel</button>
+        <button class="seg-btn" id="btn-advanced" data-mode="advanced" data-i18n="advanced">Avancerat</button>
       </div>
-      <span id="top-slug" class="slug-pill mono">--</span>
-    </div>
 
-    <div class="topbar-right">
-      <span id="region-chip" class="chip chip-dim mono">--</span>
-      <span id="utc-clock" class="chip chip-dim mono">--:--:--</span>
-      <div class="view-switch">
-        <button class="view-btn active" data-view="live">Live</button>
-        <button class="view-btn" data-view="history">History <span id="gap-badge" class="mini-badge">0</span></button>
+      <button class="btn-pill" id="btn-happening" type="button" data-i18n="show_happening">Visa vad som händer just nu</button>
+
+      <div class="seg" role="group" aria-label="Language">
+        <button class="seg-btn active" data-lang="sv">SV</button>
+        <button class="seg-btn" data-lang="en">EN</button>
       </div>
-      <button id="pause-btn" class="icon-btn" title="Pause / Resume stream">&#10074;&#10074;</button>
+
+      <button class="btn-icon" id="btn-theme" type="button" title="Byt tema / Toggle theme" aria-label="Toggle theme">&#9790;</button>
+      <button class="btn-icon" id="btn-anim" type="button" title="Pausa animationer / Pause animations" aria-label="Pause animations">&#10074;&#10074;</button>
+      <button class="btn-pill" id="btn-export" type="button" data-i18n="export_btn">Exportera</button>
     </div>
   </header>
 
-  <main class="shell">
-    <!-- PRIMARY LIVE COCKPIT -->
-    <section id="view-live" class="view active">
-      <div class="cockpit-grid">
-        <!-- LEFT COLUMN: ALL LIVE GRAPHS -->
-        <div class="col-charts">
-          <!-- Hero Chart -->
-          <div class="glass card hero-card">
-            <div class="card-bar">
-              <div class="card-title">
-                <span>Spot vs. Odds</span>
-                <span id="stream-state" class="chip chip-live">SSE</span>
-              </div>
-              <div class="legend mono">
-                <span><i class="dot dot-cyan"></i>BTC Spot</span>
-                <span><i class="dot dot-amber"></i>Strike</span>
-                <span><i class="dot dot-emerald"></i>Up %</span>
-              </div>
-            </div>
-            <div class="canvas-box hero-box">
-              <canvas id="hero-chart"></canvas>
-              <div id="hero-empty" class="empty-overlay">Connecting live stream...</div>
-              <div id="hero-tip" class="tip hidden mono"></div>
-            </div>
-          </div>
-
-          <!-- Mini Graphs Row -->
-          <div class="mini-graphs">
-            <div class="glass card mini-card">
-              <div class="card-bar">
-                <div class="card-title"><span>Depth Wall</span></div>
-                <div class="seg" id="depth-source-seg">
-                  <button class="seg-btn active" data-src="poly">Poly</button>
-                  <button class="seg-btn" data-src="binance">Binance</button>
-                </div>
-              </div>
-              <div class="canvas-box mini-box">
-                <canvas id="depth-chart"></canvas>
-                <div id="depth-empty" class="empty-overlay">Waiting for L2...</div>
-              </div>
-            </div>
-
-            <div class="glass card mini-card">
-              <div class="card-bar">
-                <div class="card-title"><span>Feed Pulse</span></div>
-                <span id="pulse-rate-num" class="mono accent-cyan">0.0 msg/s</span>
-              </div>
-              <div class="canvas-box mini-box">
-                <canvas id="pulse-chart"></canvas>
-                <div id="pulse-empty" class="empty-overlay">Sampling...</div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- RIGHT COLUMN: ODDS, L2 LADDER, TAPE -->
-        <div class="col-side">
-          <!-- UP / DOWN Tug-of-War -->
-          <div class="glass card odds-card">
-            <div class="odds-nums mono">
-              <div class="odds-col">
-                <span class="lbl">UP</span>
-                <strong id="odds-up" class="big-num text-emerald">--%</strong>
-              </div>
-              <div class="odds-mid">
-                <span id="odds-spread" class="chip chip-dim">--</span>
-                <span id="odds-fee" class="chip chip-dim">--</span>
-              </div>
-              <div class="odds-col right">
-                <span class="lbl">DOWN</span>
-                <strong id="odds-down" class="big-num text-rose">--%</strong>
-              </div>
-            </div>
-            <div class="tug-track">
-              <div id="tug-up" class="tug-up" style="width: 50%"></div>
-              <div id="tug-down" class="tug-down" style="width: 50%"></div>
-              <div id="tug-marker" class="tug-marker" style="left: 50%"></div>
-            </div>
-          </div>
-
-          <!-- L2 Book Ladder -->
-          <div class="glass card book-card">
-            <div class="card-bar">
-              <div class="seg" id="book-venue-seg">
-                <button class="seg-btn active" data-venue="poly">Polymarket</button>
-                <button class="seg-btn" data-venue="binance">Binance</button>
-              </div>
-              <div class="book-controls">
-                <select id="poly-mkt-sel" class="sel mono"></select>
-                <div class="seg" id="book-outcome-seg">
-                  <button class="seg-btn active" data-out="Up">Up</button>
-                  <button class="seg-btn" data-out="Down">Dn</button>
-                </div>
-              </div>
-            </div>
-            <div id="ladder-wrap" class="ladder mono">
-              <div class="empty-overlay">Waiting for book...</div>
-            </div>
-          </div>
-
-          <!-- Live Trade Tape -->
-          <div class="glass card tape-card">
-            <div class="card-bar">
-              <div class="card-title"><span>Tape</span></div>
-              <div class="seg" id="tape-seg">
-                <button class="seg-btn active" data-src="all">All</button>
-                <button class="seg-btn" data-src="polymarket">Poly</button>
-                <button class="seg-btn" data-src="binance">Bin</button>
-              </div>
-            </div>
-            <div id="tape-list" class="tape-list mono">
-              <div class="empty-overlay">Waiting for prints...</div>
-            </div>
-          </div>
-        </div>
+  <main class="container">
+    <!-- SKELETON ON FIRST LOAD -->
+    <div id="skeleton-state" class="skeleton-wrap">
+      <div class="skel-bar skel-hero"></div>
+      <div class="skel-grid">
+        <div class="skel-bar skel-card"></div>
+        <div class="skel-bar skel-card"></div>
       </div>
+    </div>
 
-      <!-- BOTTOM VISUAL TELEMETRY DOCK -->
-      <div class="dock-grid">
-        <div class="glass dock-card">
-          <div class="dock-lbl">FEEDS</div>
-          <div id="dock-feeds" class="dock-feeds mono"></div>
-        </div>
-
-        <div class="glass dock-card">
-          <div class="dock-lbl">LATENCY (RTT)</div>
-          <div id="dock-latency" class="dock-meters mono"></div>
-        </div>
-
-        <div class="glass dock-card">
-          <div class="dock-head">
-            <span class="dock-lbl">CLOCK SYNC</span>
-            <span id="dock-drift-val" class="mono chip chip-dim">-- ms</span>
-          </div>
-          <div class="gauge-wrap">
-            <div class="gauge-zone"></div>
-            <div class="gauge-zero"></div>
-            <div id="gauge-needle" class="gauge-needle" style="left: 50%"></div>
-          </div>
-          <div class="gauge-scale mono"><span>-50ms</span><span>0</span><span>+50ms</span></div>
-        </div>
-
-        <div class="glass dock-card dock-storage">
-          <svg class="donut-svg" viewBox="0 0 36 36">
-            <circle class="ring-track" cx="18" cy="18" r="14"></circle>
-            <circle id="disk-donut" class="donut-fill" cx="18" cy="18" r="14" stroke-dasharray="87.96" stroke-dashoffset="87.96"></circle>
-            <text id="disk-pct-txt" x="18" y="21" text-anchor="middle" class="donut-txt mono">--%</text>
-          </svg>
-          <div class="storage-meta mono">
-            <div id="dock-rows" class="storage-big">-- rows</div>
-            <div id="dock-sub" class="storage-sub">-- MB · 0 dropped</div>
-          </div>
-        </div>
+    <!-- FRIENDLY EMPTY STATE -->
+    <div id="empty-state" class="card empty-banner hidden">
+      <span class="empty-icon">&#9203;</span>
+      <div>
+        <strong data-i18n="empty_title">Inga data än, recordern startar...</strong>
+        <p class="muted" data-i18n="empty_sub">Väntar på att de första marknadsflödena ska sparas.</p>
       </div>
-    </section>
+    </div>
 
-    <!-- SECONDARY HISTORY VIEW -->
-    <section id="view-history" class="view">
-      <div class="glass card">
-        <div class="card-bar">
-          <div class="card-title"><span>Resolved Outcome Ribbon</span></div>
-          <span id="hist-mkt-count" class="chip chip-dim mono">0 markets</span>
+    <div id="app-content" class="app-stack hidden">
+      <!-- 1. HERO STATUS BANNER -->
+      <section id="hero-banner" class="card hero-banner level-ok" aria-live="polite">
+        <div class="hero-left">
+          <div class="hero-halo" id="hero-halo">
+            <span id="hero-icon" class="hero-icon" aria-hidden="true">&#10003;</span>
+          </div>
+          <div>
+            <div class="hero-kicker" data-i18n="system_status">SYSTEMSTATUS</div>
+            <h1 id="hero-headline" class="hero-title">Allt fungerar</h1>
+            <p id="hero-reason" class="hero-reason">Alla marknadsflöden tar emot data i realtid utan avbrott.</p>
+          </div>
         </div>
-        <div id="outcome-ribbon" class="outcome-ribbon mono"></div>
-      </div>
+        <div class="hero-metrics">
+          <div class="hero-stat">
+            <span class="stat-lbl" data-i18n="uptime_24h">Upptid senaste 24h</span>
+            <strong id="hero-uptime" class="stat-val mono">--%</strong>
+          </div>
+          <div class="hero-stat">
+            <span class="stat-lbl" data-i18n="since_incident">Tid sedan senaste problem</span>
+            <strong id="hero-since" class="stat-val mono">--</strong>
+          </div>
+        </div>
+      </section>
 
-      <div class="hist-grid">
-        <div class="glass card">
-          <div class="card-bar"><div class="card-title"><span>Markets</span></div></div>
-          <div class="scroll-box">
-            <table class="tbl mono">
-              <thead><tr><th>Window</th><th class="r">Strike</th><th class="r">Final</th><th class="r">Delta</th><th>Win</th></tr></thead>
-              <tbody id="hist-markets-body"></tbody>
-            </table>
+      <!-- 2. PROGRESS RING + 28-DAY CALENDAR STRIP -->
+      <section class="card progress-section">
+        <div class="progress-layout">
+          <div class="progress-ring-box">
+            <svg class="prog-svg" viewBox="0 0 120 120">
+              <circle class="prog-track" cx="60" cy="60" r="50"></circle>
+              <circle id="prog-ring-fill" class="prog-fill" cx="60" cy="60" r="50" stroke-dasharray="314.16" stroke-dashoffset="314.16"></circle>
+            </svg>
+            <div class="prog-center">
+              <strong id="prog-days" class="mono">0 / 28</strong>
+              <span data-i18n="days_unit">dagar</span>
+            </div>
+          </div>
+
+          <div class="calendar-area">
+            <div class="sec-head">
+              <div>
+                <h2 data-i18n="recording_goal">Inspelningsmål (minst 21 dagar, mål 28)</h2>
+                <p class="sec-sub" id="prog-subtitle">Varje ruta motsvarar ett dygn i UTC.</p>
+              </div>
+              <div class="cal-legend">
+                <span><i class="sq sq-complete"></i><em data-i18n="leg_complete">Komplett</em></span>
+                <span><i class="sq sq-partial"></i><em data-i18n="leg_partial">Pågående/delvis</em></span>
+                <span><i class="sq sq-gaps"></i><em data-i18n="leg_gaps">Luckor</em></span>
+              </div>
+            </div>
+
+            <div class="cal-strip-wrap">
+              <div id="calendar-strip" class="cal-strip"></div>
+              <div id="holdout-marker" class="holdout-marker">
+                <span class="holdout-flag" data-i18n="holdout_flag">75% gräns · Efter denna punkt rörs datan inte för analys</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. LIVE MARKET CARD ("Just nu") -->
+      <section class="card live-market-card">
+        <div class="sec-head">
+          <div>
+            <h2 data-i18n="just_now_title">Just nu · Bitcoin 15-minutersmarknad</h2>
+            <p class="sec-sub" data-i18n="up_down_explain">"Up" betyder att BTC-priset slutar högre (eller lika) om 15 min än när fönstret började.</p>
+          </div>
+          <span id="live-slug-pill" class="pill pill-muted mono">--</span>
+        </div>
+
+        <div class="market-now-grid">
+          <div class="countdown-box">
+            <svg class="cd-svg" viewBox="0 0 96 96">
+              <circle class="prog-track" cx="48" cy="48" r="40"></circle>
+              <circle id="cd-ring-fill" class="cd-fill" cx="48" cy="48" r="40" stroke-dasharray="251.33" stroke-dashoffset="0"></circle>
+            </svg>
+            <div class="cd-center">
+              <strong id="cd-text" class="mono">--:--</strong>
+              <span data-i18n="time_left">kvar</span>
+            </div>
+          </div>
+
+          <div class="price-compare">
+            <div class="price-tile">
+              <span class="tile-lbl" data-i18n="price_to_beat">Pris att slå</span>
+              <strong id="now-strike" class="tile-val mono">--</strong>
+            </div>
+            <div class="price-tile">
+              <span class="tile-lbl" data-i18n="current_btc">Aktuellt BTC-pris</span>
+              <strong id="now-btc" class="tile-val mono">--</strong>
+              <span id="now-btc-arrow" class="tick-arrow"></span>
+            </div>
+            <div class="price-tile">
+              <span class="tile-lbl" data-i18n="diff_lbl">Skillnad just nu</span>
+              <strong id="now-basis" class="tile-val mono">--</strong>
+            </div>
+          </div>
+
+          <div class="odds-gauge-box">
+            <div class="odds-labels mono">
+              <div class="odds-side">
+                <span class="odds-tag text-up">&#9650; UP</span>
+                <strong id="now-up-pct" class="odds-pct text-up">--%</strong>
+              </div>
+              <div class="odds-side right">
+                <span class="odds-tag text-down">DOWN &#9660;</span>
+                <strong id="now-down-pct" class="odds-pct text-down">--%</strong>
+              </div>
+            </div>
+            <div class="gauge-bar" role="img" aria-label="Up vs Down implied probability">
+              <div id="gauge-up" class="gauge-up" style="width: 50%"></div>
+              <div id="gauge-down" class="gauge-down" style="width: 50%"></div>
+              <div id="gauge-pin" class="gauge-pin" style="left: 50%"></div>
+            </div>
+            <div class="odds-foot">
+              <span class="term" data-term="spread" id="now-spread-pill">Spread: --</span>
+              <span id="now-fee-pill" class="muted">--</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. LIVE ORDER BOOK (ADVANCED ONLY) -->
+      <section class="card adv-only hidden" id="sec-orderbook">
+        <div class="sec-head">
+          <div>
+            <h2><span data-i18n="ob_title">Live orderbok</span> <button class="term-btn term" data-term="orderbook" type="button">?</button></h2>
+            <p class="sec-sub" data-i18n="ob_tip">Så här mycket kan du köpa/sälja till vilket pris</p>
+          </div>
+          <span id="ob-spread-badge" class="pill pill-info mono">Spread: --</span>
+        </div>
+
+        <div class="ob-charts-grid">
+          <div class="subcard">
+            <div class="subcard-head">
+              <strong data-i18n="poly_ob_lbl">Polymarket (Up-kontrakt)</strong>
+              <span id="poly-ob-mid" class="mono muted">Mid: --</span>
+            </div>
+            <div class="chart-box chart-ob"><canvas id="chart-ob-poly"></canvas></div>
+          </div>
+          <div class="subcard">
+            <div class="subcard-head">
+              <strong data-i18n="bin_ob_lbl">Binance Spot (BTCUSDT)</strong>
+              <span id="bin-ob-mid" class="mono muted">Mid: --</span>
+            </div>
+            <div class="chart-box chart-ob"><canvas id="chart-ob-bin"></canvas></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. FEED HEALTH GRID (7 CARDS) -->
+      <section class="card">
+        <div class="sec-head">
+          <div>
+            <h2 data-i18n="feeds_title">Datakällor &amp; hälsa</h2>
+            <p class="sec-sub" data-i18n="feeds_sub">Hovra eller tryck på en term för förklaring.</p>
+          </div>
+          <span class="pill pill-muted mono" id="feeds-summary-pill">7 källor</span>
+        </div>
+        <div id="feed-health-grid" class="feed-grid"></div>
+      </section>
+
+      <!-- 6. SPEED & TIMING (ADVANCED ONLY) -->
+      <section class="card adv-only hidden" id="sec-timing">
+        <div class="sec-head">
+          <div>
+            <h2><span data-i18n="timing_title">Hastighet &amp; tidssynk</span> <button class="term-btn term" data-term="rtt" type="button">?</button></h2>
+            <p class="sec-sub" data-i18n="timing_why">Mäter hur snabbt vår server når börserna — avgör om prisändringar hinner utnyttjas innan andra reagerar.</p>
+          </div>
+          <span id="timing-region-pill" class="pill pill-info mono">Region: --</span>
+        </div>
+
+        <div class="timing-grid">
+          <div id="latency-cards" class="latency-cards"></div>
+          <div class="subcard clock-dial-card">
+            <div class="subcard-head">
+              <strong data-i18n="clock_dial_title">Klockavvikelse (NTP)</strong>
+              <span id="clock-drift-badge" class="pill mono">-- ms</span>
+            </div>
+            <div class="dial-wrap">
+              <svg class="dial-svg" viewBox="0 0 200 115">
+                <path d="M 20 100 A 80 80 0 0 1 180 100" fill="none" stroke="var(--border-hi)" stroke-width="14" stroke-linecap="round"></path>
+                <path d="M 55 34 A 80 80 0 0 1 145 34" fill="none" stroke="rgba(16,185,129,0.45)" stroke-width="14"></path>
+                <line id="dial-needle" x1="100" y1="100" x2="100" y2="28" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"></line>
+                <circle cx="100" cy="100" r="6" fill="var(--accent)"></circle>
+              </svg>
+              <div class="dial-scale mono"><span>-100 ms</span><span data-i18n="safe_zone">Säker zon (&plusmn;50ms)</span><span>+100 ms</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 7. GAPS & INCIDENTS (ADVANCED ONLY) -->
+      <section class="card adv-only hidden" id="sec-incidents">
+        <div class="sec-head">
+          <div>
+            <h2><span data-i18n="incidents_title">Luckor &amp; avbrott</span> <button class="term-btn term" data-term="sequence_gap" type="button">?</button></h2>
+            <p class="sec-sub" data-i18n="incidents_sub">Klicka på en markering i tidslinjen för att se vad som hände.</p>
+          </div>
+          <div class="seg" id="inc-window-seg">
+            <button class="seg-btn active" data-win="24h">24h</button>
+            <button class="seg-btn" data-win="7d">7d</button>
           </div>
         </div>
 
-        <div class="glass card">
-          <div class="card-bar">
-            <div class="card-title"><span>Gap Audit</span></div>
-            <input id="gap-search" class="inp mono" type="search" placeholder="Filter...">
-          </div>
-          <div class="scroll-box">
-            <table class="tbl mono">
-              <thead><tr><th>UTC</th><th>Feed</th><th>Reason</th><th class="r">ms</th><th>Details</th></tr></thead>
-              <tbody id="hist-gaps-body"></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-
-      <div class="hist-grid">
-        <div class="glass card">
-          <div class="card-bar"><div class="card-title"><span>Fee Snapshots</span></div></div>
-          <div class="scroll-box short">
-            <table class="tbl mono">
-              <thead><tr><th>UTC</th><th>Slug</th><th>Type</th><th class="r">Base</th><th class="r">Rate</th></tr></thead>
-              <tbody id="hist-fees-body"></tbody>
-            </table>
-          </div>
+        <div class="inc-counters mono">
+          <div class="inc-stat"><span data-i18n="inc_total">Totalt avbrott</span><strong id="inc-cnt-total">0</strong></div>
+          <div class="inc-stat"><span data-i18n="inc_repaired">Auto-reparerade</span><strong id="inc-cnt-repaired">0</strong></div>
+          <div class="inc-stat"><span data-i18n="inc_downtime">Total avbrottstid</span><strong id="inc-cnt-dur">0 s</strong></div>
         </div>
 
-        <div class="glass card">
-          <div class="card-bar"><div class="card-title"><span>Parquet Partitions</span></div></div>
-          <div class="scroll-box short">
-            <table class="tbl mono">
-              <thead><tr><th>Source</th><th>Table</th><th class="r">Files</th><th class="r">MB</th></tr></thead>
-              <tbody id="hist-parts-body"></tbody>
-            </table>
+        <div class="timeline-track-wrap">
+          <div id="incident-timeline" class="incident-timeline"></div>
+          <div class="timeline-labels mono"><span id="tl-start">-24h</span><span id="tl-mid">-12h</span><span data-i18n="now_lbl">Nu</span></div>
+        </div>
+        <div id="incident-detail-box" class="incident-detail hidden"></div>
+      </section>
+
+      <!-- 8. DATA GROWTH (ADVANCED ONLY) -->
+      <section class="card adv-only hidden" id="sec-growth">
+        <div class="sec-head">
+          <div>
+            <h2 data-i18n="growth_title">Datatillväxt &amp; diskutrymme</h2>
+            <p class="sec-sub" id="growth-rate-sub">Beräknar lagringstakt och återstående diskutrymme.</p>
+          </div>
+          <span id="disk-eta-pill" class="pill pill-info mono">--</span>
+        </div>
+
+        <div class="growth-grid">
+          <div class="chart-box chart-growth"><canvas id="chart-growth"></canvas></div>
+          <div class="growth-side">
+            <div class="disk-bar-box">
+              <div class="disk-bar-head mono">
+                <span data-i18n="disk_used_lbl">Använd disk</span>
+                <span id="growth-disk-pct">--%</span>
+              </div>
+              <div class="bar-track"><div id="growth-disk-fill" class="bar-fill"></div></div>
+            </div>
+            <div id="source-files-list" class="source-files mono"></div>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
+
+      <!-- 9. COLLECTED SO FAR -->
+      <section class="card collected-section">
+        <div class="sec-head">
+          <div>
+            <h2 data-i18n="collected_title">Insamlat hittills</h2>
+            <p class="sec-sub" data-i18n="collected_sub">Sammanställning av inspelade 15-minutersmarknader och datakvalitet enligt Amendment 1.</p>
+          </div>
+          <span id="quality-score-badge" class="pill pill-ok mono">Datakvalitet: --%</span>
+        </div>
+
+        <div class="counters-grid mono">
+          <div class="counter-tile"><span data-i18n="cnt_markets">15m marknader</span><strong id="cnt-markets">0</strong></div>
+          <div class="counter-tile"><span data-i18n="cnt_resolved">Avgjorda utfall</span><strong id="cnt-resolved">0</strong></div>
+          <div class="counter-tile"><span data-i18n="cnt_book_updates">Orderboksuppdateringar</span><strong id="cnt-updates">0</strong></div>
+          <div class="counter-tile"><span data-i18n="cnt_trades">Registrerade avslut</span><strong id="cnt-trades">0</strong></div>
+        </div>
+
+        <div class="collected-bars">
+          <div class="subcard">
+            <div class="subcard-head">
+              <strong data-i18n="outcomes_tally">Utfall hittills (Up vs Down)</strong>
+              <span id="outcomes-ratio" class="mono muted">-- / --</span>
+            </div>
+            <div class="bar-track bar-dual">
+              <div id="out-up-bar" class="bar-up" style="width: 50%"></div>
+              <div id="out-down-bar" class="bar-down" style="width: 50%"></div>
+            </div>
+          </div>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <strong><span data-i18n="power_title">Statistisk styrka (Module J)</span> <button class="term-btn term" data-term="power" type="button">?</button></strong>
+              <span id="power-ratio" class="mono muted">0 / 400</span>
+            </div>
+            <div class="bar-track"><div id="power-bar-fill" class="bar-fill"></div></div>
+            <p id="power-caption" class="sec-sub">Du har 0 av ca 400 oberoende marknader som behövs för att kunna avgöra om en edge finns.</p>
+          </div>
+        </div>
+
+        <div class="honest-note">
+          <span aria-hidden="true">&#9432;</span>
+          <span data-i18n="honest_disclaimer">Tidiga siffror och enstaka utfall är INTE bevis på en edge. Slutsatser dras först efter avslutad inspelning och ett enda test på den orörda holdout-datan.</span>
+        </div>
+      </section>
+    </div>
   </main>
 
+  <!-- FLOATING ? BUTTON -->
+  <button id="fab-help" class="fab-help" type="button" title="Hjälp &amp; Ordlista" aria-label="Hjälp och ordlista">?</button>
+
+  <!-- ASK / EXPLAIN DRAWER -->
+  <aside id="help-drawer" class="drawer hidden" aria-hidden="true">
+    <div class="drawer-head">
+      <h2 data-i18n="help_title">Så fungerar det här &amp; Ordlista</h2>
+      <button id="close-help" class="btn-icon" type="button">&times;</button>
+    </div>
+    <div class="drawer-body">
+      <h3 data-i18n="guide_title">Studien i 5 enkla steg</h3>
+      <ol class="guide-steps">
+        <li><strong data-i18n="step1_t">1. Spela in (28 dagar)</strong><p data-i18n="step1_d">Systemet sparar alla priser och orderrörelser publikt utan att handla.</p></li>
+        <li><strong data-i18n="step2_t">2. Verifiera datakvalitet</strong><p data-i18n="step2_d">Fönster med luckor &gt; 5 s eller klockfel &gt; 100 ms sorteras bort mekaniskt.</p></li>
+        <li><strong data-i18n="step3_t">3. Analysera första 75%</strong><p data-i18n="step3_d">Modeller och kostnader testas endast på de första tre veckorna.</p></li>
+        <li><strong data-i18n="step4_t">4. Testa EN gång på sista 25%</strong><p data-i18n="step4_d">Den orörda holdout-datan avgör om en verklig netto-edge finns.</p></li>
+        <li><strong data-i18n="step5_t">5. Beslut: GO / PIVOT / STOP / EXTEND</strong><p data-i18n="step5_d">Om ingen edge finns avslutas projektet — vilket sparar kapital.</p></li>
+      </ol>
+
+      <h3 data-i18n="glossary_title">Ordlista (enkla förklaringar)</h3>
+      <div id="glossary-list" class="glossary-list"></div>
+    </div>
+  </aside>
+
+  <!-- LIVE PLAIN-LANGUAGE EVENT STREAM DRAWER -->
+  <aside id="events-drawer" class="drawer hidden" aria-hidden="true">
+    <div class="drawer-head">
+      <h2 data-i18n="happening_title">Vad som händer just nu</h2>
+      <button id="close-events" class="btn-icon" type="button">&times;</button>
+    </div>
+    <div class="drawer-body">
+      <div id="plain-events-list" class="plain-events-list mono"></div>
+    </div>
+  </aside>
+
+  <!-- FLOATING TERM TOOLTIP -->
+  <div id="term-popover" class="term-popover hidden" role="tooltip"></div>
+
+  <script src="/static/vendor/chart.umd.min.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

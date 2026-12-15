@@ -36,7 +36,7 @@ plopp = "plopp.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-plopp = ["dashboard/static/*"]
+plopp = ["dashboard/static/*", "dashboard/static/vendor/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -11,6 +11,7 @@ import typer
 from aiohttp import web
 
 from plopp.config import load_config
+from plopp.dashboard.demo import DemoDataGenerator
 from plopp.dashboard.quality import create_dashboard_app, print_quality_report
 from plopp.recorder import RecorderOrchestrator
 from plopp.replay.replayer import MarketDataReplayer
@@ -57,12 +58,18 @@ def quality_report(
 @app.command()
 def dashboard(
     config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to YAML config file."),
+    demo: bool = typer.Option(False, "--demo", help="Run with realistic synthetic demo data (no recorder needed)."),
+    host: Optional[str] = typer.Option(None, "--host", help="Bind host override (default from config: 127.0.0.1)."),
+    port: Optional[int] = typer.Option(None, "--port", help="Bind port override (default from config: 8787)."),
 ) -> None:
-    """Run the standalone HTTP data-quality dashboard."""
+    """Run the standalone read-only HTTP data-quality dashboard."""
     cfg = load_config(config)
     configure_logging(cfg.log_level, cfg.log_format)
-    dash_app = create_dashboard_app(cfg)
-    web.run_app(dash_app, host=cfg.telemetry.dashboard_host, port=cfg.telemetry.dashboard_port)
+    demo_gen = DemoDataGenerator(cfg) if demo else None
+    dash_app = create_dashboard_app(cfg, demo_generator=demo_gen)
+    bind_host = host or cfg.telemetry.dashboard_host
+    bind_port = port or cfg.telemetry.dashboard_port
+    web.run_app(dash_app, host=bind_host, port=bind_port)
 
 
 @app.command()

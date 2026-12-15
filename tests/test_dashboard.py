@@ -1,14 +1,151 @@
-"""Unit and HTTP/SSE integration tests for the Plopp web dashboard."""
+"""Unit and HTTP/SSE integration tests for the Plopp dashboard and analytics."""
 
 import json
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from plopp.config import AppConfig
+from plopp.config import AppConfig, DashboardThresholds
+from plopp.dashboard.analytics import (
+    compute_quality_and_power,
+    downsample_series,
+    evaluate_system_status,
+)
+from plopp.dashboard.demo import DemoDataGenerator
 from plopp.dashboard.live_state import LiveStateHub
 from plopp.dashboard.quality import collect_quality_metrics, create_dashboard_app
 from plopp.storage.metadata_db import MetadataDB
+
+
+def test_downsample_series_caps_and_preserves_extrema():
+    pts = [{"t": i, "v": float(i)} for i in range(100)]
+    pts[37]["v"] = 999.0
+    pts[63]["v"] = -500.0
+    sampled = downsample_series(pts, max_points=20, value_key="v")
+    assert len(sampled) <= 20
+    assert sampled[0]["t"] == 0
+    assert sampled[-1]["t"] == 99
+    vals = [p["v"] for p in sampled]
+    assert 999.0 in vals
+    assert -500.0 in vals
+
+
+def test_evaluate_system_status_green_yellow_red_thresholds():
+    th = DashboardThresholds(
+        warn_uptime_pct=99.0,
+        error_uptime_pct=95.0,
+        warn_drift_ms=50.0,
+        error_drift_ms=100.0,
+        warn_gap_seconds=5.0,
+        warn_disk_pct=80.0,
+        error_disk_pct=90.0,
+    )
+    now_ns = 1_700_000_000_000_000_000
+    ok_feeds = [
+        {"feed": "polymarket_clob", "connected": True, "uptime_pct": 100.0, "last_msg_ts_ns": now_ns - 200_000_000},
+        {"feed": "binance_spot", "connected": True, "uptime_pct": 100.0, "last_msg_ts_ns": now_ns - 200_000_000},
+    ]
+
+    # Green
+    s_ok = evaluate_system_status(
+        feeds=ok_feeds,
+        recent_gaps=[],
+        latest_drift_ms=-4.0,
+        disk_used_pct=45.0,
+        thresholds=th,
+        mode="live",
+        now_ns=now_ns,
+    )
+    assert s_ok["level"] == "ok"
+    assert s_ok["headline_sv"] == "Allt fungerar"
+
+    # Yellow (recent > 5s gap in 24h)
+    s_warn = evaluate_system_status(
+        feeds=ok_feeds,
+        recent_gaps=[{"feed": "binance_spot", "recv_ts_ns": now_ns - 3600_000_000_000, "gap_duration_ms": 12000.0}],
+        latest_drift_ms=-4.0,
+        disk_used_pct=45.0,
+        thresholds=th,
+        mode="live",
+        now_ns=now_ns,
+    )
+    assert s_warn["level"] == "warn"
+    assert s_warn["headline_sv"] == "Något behöver uppmärksamhet"
+
+    # Yellow (disk >= 80%)
+    s_warn_disk = evaluate_system_status(
+        feeds=ok_feeds,
+        recent_gaps=[],
+        latest_drift_ms=0.0,
+        disk_used_pct=82.5,
+        thresholds=th,
+        mode="live",
+        now_ns=now_ns,
+    )
+    assert s_warn_disk["level"] == "warn"
+
+    # Red (feed disconnected)
+    bad_feeds = [
+        {"feed": "polymarket_clob", "connected": False, "uptime_pct": 92.0, "last_msg_ts_ns": now_ns},
+        {"feed": "binance_spot", "connected": True, "uptime_pct": 100.0, "last_msg_ts_ns": now_ns},
+    ]
+    s_err = evaluate_system_status(
+        feeds=bad_feeds,
+        recent_gaps=[],
+        latest_drift_ms=0.0,
+        disk_used_pct=45.0,
+        thresholds=th,
+        mode="live",
+        now_ns=now_ns,
+    )
+    assert s_err["level"] == "error"
+    assert s_err["headline_sv"] == "Inspelningen har problem"
+
+    # Red (clock drift >= 100ms)
+    s_err_drift = evaluate_system_status(
+        feeds=ok_feeds,
+        recent_gaps=[],
+        latest_drift_ms=120.0,
+        disk_used_pct=45.0,
+        thresholds=th,
+        mode="live",
+        now_ns=now_ns,
+    )
+    assert s_err_drift["level"] == "error"
+
+
+def test_compute_quality_and_power_exclusions():
+    th = DashboardThresholds(warn_gap_seconds=5.0, error_drift_ms=100.0, power_target_markets=400)
+    markets = [
+        {
+            "slug": "m1",
+            "event_start_time": "2026-12-16T00:00:00Z",
+            "end_date": "2026-12-16T00:15:00Z",
+            "closed": True,
+            "winning_outcome": "Up",
+        },
+        {
+            "slug": "m2",
+            "event_start_time": "2026-12-16T00:15:00Z",
+            "end_date": "2026-12-16T00:30:00Z",
+            "closed": True,
+            "winning_outcome": "Down",
+        },
+    ]
+    # Gap > 5s inside m2 window (00:20 UTC)
+    m2_mid_ns = 1797380400 * 1_000_000_000  # 2026-12-16T00:20:00Z
+    res = compute_quality_and_power(
+        markets_list=markets,
+        gap_events=[{"recv_ts_ns": m2_mid_ns, "gap_duration_ms": 8000.0}],
+        clock_drift_history=[],
+        thresholds=th,
+    )
+    assert res["total_markets"] == 2
+    assert res["resolved_markets"] == 2
+    assert res["passing_windows"] == 1
+    assert res["excluded_windows"] == 1
+    assert res["quality_score_pct"] == 50.0
+    assert res["remaining_markets"] == 398
 
 
 def test_live_state_hub_buffers_and_snapshot():
@@ -40,7 +177,7 @@ def test_live_state_hub_buffers_and_snapshot():
 
 
 @pytest.mark.asyncio
-async def test_dashboard_http_routes_and_sse_stream(tmp_data_dir):
+async def test_dashboard_http_routes_auth_demo_and_sse(tmp_data_dir):
     cfg = AppConfig(
         region="test-region",
         data_dir=tmp_data_dir,
@@ -71,6 +208,7 @@ async def test_dashboard_http_routes_and_sse_stream(tmp_data_dir):
         assert r_index.status == 200
         html_body = await r_index.text()
         assert "PLOPP" in html_body
+        assert "/static/vendor/chart.umd.min.js" in html_body
         assert "/static/app.js" in html_body
 
         r_css = await client.get("/static/styles.css")
@@ -81,11 +219,12 @@ async def test_dashboard_http_routes_and_sse_stream(tmp_data_dir):
         assert r_js.status == 200
         assert "EventSource" in await r_js.text()
 
+        r_vendor = await client.get("/static/vendor/chart.umd.min.js")
+        assert r_vendor.status == 200
+
         # Path traversal / non-allowlisted files must return 404
-        r_bad1 = await client.get("/static/quality.py")
-        assert r_bad1.status == 404
-        r_bad2 = await client.get("/static/..%2Fquality.py")
-        assert r_bad2.status == 404
+        assert (await client.get("/static/quality.py")).status == 404
+        assert (await client.get("/static/..%2Fquality.py")).status == 404
 
         r_health = await client.get("/health")
         assert r_health.status == 200
@@ -95,10 +234,15 @@ async def test_dashboard_http_routes_and_sse_stream(tmp_data_dir):
         assert r_status.status == 200
         status_json = await r_status.json()
         assert status_json["mode"] == "live"
+        assert len(status_json["feed_cards"]) == 7
         assert len(status_json["gap_events_recent"]) == 1
         assert status_json["live"]["run_id"] == "r1"
 
-        # Read one SSE data frame from /api/stream
+        r_inc = await client.get("/api/incidents?window=24h")
+        assert r_inc.status == 200
+        assert (await r_inc.json())["window"] == "24h"
+
+        # SSE frame
         r_sse = await client.get("/api/stream")
         assert r_sse.status == 200
         assert r_sse.headers["Content-Type"].startswith("text/event-stream")
@@ -107,8 +251,34 @@ async def test_dashboard_http_routes_and_sse_stream(tmp_data_dir):
         assert decoded.startswith("data: ")
         payload = json.loads(decoded[len("data: "):])
         assert payload["region"] == "test-region"
-        assert payload["live"]["run_id"] == "r1"
         r_sse.close()
+
+
+@pytest.mark.asyncio
+async def test_dashboard_optional_auth_and_demo_mode(tmp_data_dir):
+    cfg = AppConfig(
+        region="demo-se",
+        data_dir=tmp_data_dir,
+        metadata_db_path=tmp_data_dir / "metadata.sqlite",
+    )
+    cfg.telemetry.dashboard_auth_token = "secret-token-123"
+    demo = DemoDataGenerator(cfg)
+    app = create_dashboard_app(cfg, demo_generator=demo)
+
+    async with TestClient(TestServer(app)) as client:
+        # /health remains accessible for uptime monitors
+        assert (await client.get("/health")).status == 200
+        # Protected endpoints require token
+        assert (await client.get("/")).status == 401
+        assert (await client.get("/api/status")).status == 401
+
+        # Bearer token succeeds
+        r_ok = await client.get("/api/status", headers={"Authorization": "Bearer secret-token-123"})
+        assert r_ok.status == 200
+        data = await r_ok.json()
+        assert data["mode"] == "demo"
+        assert len(data["feed_cards"]) == 7
+        assert data["progress"]["target_days"] == 28
 
 
 def test_collect_quality_metrics_historical_mode(tmp_data_dir):
@@ -121,3 +291,4 @@ def test_collect_quality_metrics_historical_mode(tmp_data_dir):
     assert m["mode"] == "historical"
     assert m["live"] is None
     assert m["region"] == "hist-region"
+    assert len(m["feed_cards"]) == 7

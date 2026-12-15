@@ -49,6 +49,21 @@ telemetry:
   outage_alert_seconds: 30.0
   dashboard_host: "127.0.0.1"
   dashboard_port: 8787
+  dashboard_auth_token: ""
+  dashboard_thresholds:
+    warn_uptime_pct: 99.0
+    error_uptime_pct: 95.0
+    warn_drift_ms: 50.0
+    error_drift_ms: 100.0
+    warn_gap_seconds: 5.0
+    warn_stale_seconds: 20.0
+    error_stale_seconds: 60.0
+    warn_disk_pct: 80.0
+    error_disk_pct: 90.0
+    target_days: 28
+    min_days: 21
+    holdout_ratio: 0.75
+    power_target_markets: 400
 
 alerts:
   telegram_bot_token: ""
