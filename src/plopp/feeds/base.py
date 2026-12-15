@@ -1,0 +1,106 @@
+"""Shared feed base classes, exponential backoff, stats, and gap-event helpers."""
+
+from __future__ import annotations
+
+import random
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from plopp.storage.metadata_db import MetadataDB
+from plopp.storage.parquet_writer import ParquetBatchWriter
+from plopp.telemetry.clock import now_ns
+
+
+@dataclass(slots=True)
+class FeedStats:
+    feed: str
+    connected: bool = False
+    connect_count: int = 0
+    total_messages: int = 0
+    gap_count: int = 0
+    last_msg_ts_ns: int | None = None
+    last_exchange_ts_ms: int | None = None
+    disconnected_since_mono: float | None = field(default_factory=time.monotonic)
+    connected_since_mono: float | None = None
+    accumulated_uptime_s: float = 0.0
+    started_mono: float = field(default_factory=time.monotonic)
+
+    def mark_connected(self) -> float | None:
+        """Mark feed connected; returns downtime duration in ms if previously disconnected."""
+        now_m = time.monotonic()
+        downtime_ms: float | None = None
+        if not self.connected and self.disconnected_since_mono is not None and self.connect_count > 0:
+            downtime_ms = (now_m - self.disconnected_since_mono) * 1000.0
+        self.connected = True
+        self.connect_count += 1
+        self.connected_since_mono = now_m
+        self.disconnected_since_mono = None
+        return downtime_ms
+
+    def mark_disconnected(self) -> None:
+        now_m = time.monotonic()
+        if self.connected and self.connected_since_mono is not None:
+            self.accumulated_uptime_s += max(0.0, now_m - self.connected_since_mono)
+        self.connected = False
+        self.connected_since_mono = None
+        if self.disconnected_since_mono is None:
+            self.disconnected_since_mono = now_m
+
+    def current_uptime_seconds(self) -> float:
+        total = self.accumulated_uptime_s
+        if self.connected and self.connected_since_mono is not None:
+            total += max(0.0, time.monotonic() - self.connected_since_mono)
+        return total
+
+    def current_outage_seconds(self) -> float:
+        if self.connected or self.disconnected_since_mono is None:
+            return 0.0
+        return max(0.0, time.monotonic() - self.disconnected_since_mono)
+
+
+class ExponentialBackoff:
+    """Jittered exponential backoff helper."""
+
+    def __init__(self, min_delay: float = 1.0, max_delay: float = 60.0) -> None:
+        self._min = min_delay
+        self._max = max_delay
+        self._attempt = 0
+
+    def reset(self) -> None:
+        self._attempt = 0
+
+    def next_delay(self) -> float:
+        raw = min(self._max, self._min * (2 ** self._attempt))
+        self._attempt = min(self._attempt + 1, 16)
+        # Full jitter in [0.5 * raw, 1.0 * raw]
+        return raw * (0.5 + 0.5 * random.random())
+
+
+async def record_gap_event(
+    writer: ParquetBatchWriter,
+    db: MetadataDB,
+    *,
+    feed: str,
+    stream: str,
+    reason: str,
+    expected_seq: int | None = None,
+    actual_seq: int | None = None,
+    gap_duration_ms: float | None = None,
+    details: str = "",
+) -> None:
+    """Persist an explicit gap marker to both Parquet and SQLite."""
+    ts_ns, mono_ns = now_ns()
+    row: dict[str, Any] = {
+        "recv_ts_ns": ts_ns,
+        "monotonic_ns": mono_ns,
+        "feed": feed,
+        "stream": stream,
+        "reason": reason,
+        "expected_seq": expected_seq,
+        "actual_seq": actual_seq,
+        "gap_duration_ms": gap_duration_ms,
+        "details": details,
+    }
+    writer.enqueue_nowait("system", "system_gap_events", row)
+    await db.insert_gap_event(row)

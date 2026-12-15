@@ -1,0 +1,21 @@
+Metadata-Version: 2.4
+Name: plopp
+Version: 0.1.0
+Summary: Read-only Polymarket & spot crypto market microstructure recorder and analysis toolkit
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: aiohttp>=3.9.0
+Requires-Dist: aiosqlite>=0.20.0
+Requires-Dist: polars>=1.0.0
+Requires-Dist: psutil>=5.9.0
+Requires-Dist: pyarrow>=16.0.0
+Requires-Dist: pydantic>=2.7.0
+Requires-Dist: pydantic-settings>=2.2.0
+Requires-Dist: pyyaml>=6.0.1
+Requires-Dist: rich>=13.7.0
+Requires-Dist: structlog>=24.1.0
+Requires-Dist: typer>=0.12.0
+Requires-Dist: websockets>=12.0
+Provides-Extra: dev
+Requires-Dist: pytest>=8.0.0; extra == "dev"
+Requires-Dist: pytest-asyncio>=0.23.0; extra == "dev"

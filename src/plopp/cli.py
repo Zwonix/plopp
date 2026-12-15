@@ -1,0 +1,133 @@
+"""CLI entrypoint for Plopp recorder, quality dashboard, replay, and backups."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+from pathlib import Path
+from typing import Optional
+
+import typer
+from aiohttp import web
+
+from plopp.config import load_config
+from plopp.dashboard.quality import create_dashboard_app, print_quality_report
+from plopp.recorder import RecorderOrchestrator
+from plopp.replay.replayer import MarketDataReplayer
+from plopp.storage.backup import create_backup
+from plopp.telemetry.logging import configure_logging
+
+app = typer.Typer(
+    name="plopp",
+    help="Read-only Polymarket & spot crypto microstructure recorder and replay tool.",
+    no_args_is_help=True,
+)
+
+
+@app.command()
+def record(
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to YAML config file."),
+    duration: Optional[float] = typer.Option(
+        None, "--duration", "-d", help="Optional run duration in seconds (default: run until stopped)."
+    ),
+    no_dashboard: bool = typer.Option(
+        False, "--no-dashboard", help="Disable the embedded HTTP quality dashboard."
+    ),
+) -> None:
+    """Start the Milestone 1 read-only market data recorder."""
+    cfg = load_config(config)
+    configure_logging(cfg.log_level, cfg.log_format)
+    orch = RecorderOrchestrator(
+        cfg,
+        duration_seconds=duration,
+        enable_dashboard=not no_dashboard,
+    )
+    asyncio.run(orch.run())
+
+
+@app.command("quality-report")
+def quality_report(
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to YAML config file."),
+) -> None:
+    """Print a data-quality summary report from recorded SQLite & Parquet files."""
+    cfg = load_config(config)
+    print_quality_report(cfg)
+
+
+@app.command()
+def dashboard(
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to YAML config file."),
+) -> None:
+    """Run the standalone HTTP data-quality dashboard."""
+    cfg = load_config(config)
+    configure_logging(cfg.log_level, cfg.log_format)
+    dash_app = create_dashboard_app(cfg)
+    web.run_app(dash_app, host=cfg.telemetry.dashboard_host, port=cfg.telemetry.dashboard_port)
+
+
+@app.command()
+def replay(
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to YAML config file."),
+    date: Optional[str] = typer.Option(None, "--date", help="Filter UTC date partition (YYYY-MM-DD)."),
+    speed: float = typer.Option(1.0, "--speed", help="Replay speed multiplier (0 = unthrottled)."),
+    limit: int = typer.Option(25, "--limit", help="Maximum events to print (0 = unlimited)."),
+) -> None:
+    """Stream recorded Parquet events back in original chronological order."""
+    cfg = load_config(config)
+    replayer = MarketDataReplayer(cfg.raw_data_dir, date_filter=date)
+
+    async def _run() -> None:
+        count = 0
+        async for ev in replayer.stream(speed=speed, limit=limit if limit > 0 else None):
+            ts_iso = dt.datetime.fromtimestamp(
+                ev.recv_ts_ns / 1_000_000_000, tz=dt.timezone.utc
+            ).isoformat()
+            gap_tag = " [GAP]" if ev.is_gap_marker else ""
+            summary_keys = {
+                k: ev.record[k]
+                for k in (
+                    "market_slug",
+                    "outcome",
+                    "symbol",
+                    "price",
+                    "best_bid",
+                    "best_ask",
+                    "side",
+                    "reason",
+                    "metric_type",
+                    "value",
+                )
+                if k in ev.record and ev.record[k] is not None
+            }
+            typer.echo(f"{ts_iso} | {ev.source}.{ev.table}{gap_tag} | {summary_keys}")
+            count += 1
+        typer.echo(f"Replayed {count} events.")
+
+    asyncio.run(_run())
+
+
+@app.command()
+def backup(
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to YAML config file."),
+    date: Optional[str] = typer.Option(
+        None, "--date", help="Specific UTC date partition (YYYY-MM-DD); default archives all closed partitions."
+    ),
+) -> None:
+    """Create a compressed .tar.gz backup of closed UTC partitions and SQLite metadata."""
+    cfg = load_config(config)
+    configure_logging(cfg.log_level, cfg.log_format)
+    archive = create_backup(
+        raw_dir=cfg.raw_data_dir,
+        metadata_db_path=cfg.metadata_db_path,
+        backup_dir=cfg.backup_dir,
+        target_date=date,
+    )
+    typer.echo(f"Backup written to {archive}")
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()

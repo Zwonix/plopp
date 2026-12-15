@@ -1,0 +1,193 @@
+"""Nanosecond timestamping, clock-drift probing (chrony/w32tm/SNTP), and endpoint RTT probes."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import shutil
+import socket
+import struct
+import sys
+import time
+from dataclasses import dataclass
+
+import aiohttp
+import structlog
+
+from plopp.config import AppConfig
+
+log = structlog.get_logger(__name__)
+
+_NTP_EPOCH_DELTA = 2208988800  # seconds between 1900-01-01 and 1970-01-01
+
+
+@dataclass(slots=True)
+class ClockDriftSample:
+    ts_ns: int
+    monotonic_ns: int
+    source: str
+    offset_ms: float | None
+    error: str = ""
+
+
+@dataclass(slots=True)
+class LatencyProbeSample:
+    ts_ns: int
+    monotonic_ns: int
+    region: str
+    target: str
+    rtt_ms: float | None
+    status_code: int | None
+    error: str = ""
+
+
+def now_ns() -> tuple[int, int]:
+    """Return (wall_clock_utc_ns, monotonic_ns)."""
+    return time.time_ns(), time.monotonic_ns()
+
+
+def parse_chronyc_tracking(output: str) -> float | None:
+    """Parse `chronyc tracking` output and return system time offset in milliseconds."""
+    # Example: "System time     : 0.000123456 seconds fast of NTP time"
+    # or:      "System time     : 0.001234567 seconds slow of NTP time"
+    m = re.search(
+        r"System time\s*:\s*([+-]?\d+(?:\.\d+)?)\s+seconds\s+(fast|slow)",
+        output,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    val_sec = float(m.group(1))
+    sign = 1.0 if m.group(2).lower() == "fast" else -1.0
+    return sign * val_sec * 1000.0
+
+
+def parse_w32tm_stripchart(output: str) -> float | None:
+    """Parse `w32tm /stripchart /dataonly` output and return offset in milliseconds."""
+    # Example line: "23:35:10, +00.0123456s" or "12:00:00, -0.0045123s"
+    m = re.search(r",\s*([+-]?\d+(?:\.\d+)?)s\b", output)
+    if not m:
+        return None
+    return float(m.group(1)) * 1000.0
+
+
+def parse_sntp_response(packet: bytes, t1_ns: int, t4_ns: int) -> float:
+    """Compute clock offset (local - server) in ms from a 48-byte NTP v3/v4 packet."""
+    if len(packet) < 48:
+        raise ValueError(f"Expected >= 48-byte NTP packet, got {len(packet)}")
+    # Transmit and receive timestamps are bytes 32..40 (T2) and 40..48 (T3)
+    rx_sec, rx_frac = struct.unpack("!II", packet[32:40])
+    tx_sec, tx_frac = struct.unpack("!II", packet[40:48])
+
+    t2_ns = int(((rx_sec - _NTP_EPOCH_DELTA) + (rx_frac / 2**32)) * 1_000_000_000)
+    t3_ns = int(((tx_sec - _NTP_EPOCH_DELTA) + (tx_frac / 2**32)) * 1_000_000_000)
+
+    # Standard NTP offset: theta = ((T2 - T1) + (T3 - T4)) / 2  (server - local)
+    # Return (local - server) in ms so positive means local clock is ahead, matching chrony "fast".
+    theta_server_minus_local_ns = ((t2_ns - t1_ns) + (t3_ns - t4_ns)) / 2.0
+    return -theta_server_minus_local_ns / 1_000_000.0
+
+
+def _sntp_query_sync(ntp_server: str, timeout: float = 3.0) -> float:
+    """Perform a blocking SNTP UDP query (run in thread executor)."""
+    req = bytearray(48)
+    req[0] = 0x1B  # LI=0, VN=3, Mode=3 (client)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        t1_ns = time.time_ns()
+        sock.sendto(req, (ntp_server, 123))
+        data, _ = sock.recvfrom(1024)
+        t4_ns = time.time_ns()
+        return parse_sntp_response(data, t1_ns, t4_ns)
+    finally:
+        sock.close()
+
+
+async def _run_cmd(args: list[str], timeout: float = 5.0) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.communicate()
+        return -1, "timeout"
+    text = (stdout or b"").decode(errors="replace") + "\n" + (stderr or b"").decode(errors="replace")
+    return proc.returncode or 0, text
+
+
+async def probe_clock_drift(ntp_server: str = "pool.ntp.org") -> ClockDriftSample:
+    """Measure local clock drift via chronyc, w32tm, or direct SNTP UDP query."""
+    ts_ns, mono_ns = now_ns()
+
+    if shutil.which("chronyc"):
+        rc, out = await _run_cmd(["chronyc", "tracking"])
+        if rc == 0:
+            offset = parse_chronyc_tracking(out)
+            if offset is not None:
+                return ClockDriftSample(ts_ns, mono_ns, "chronyc", offset)
+
+    if sys.platform.startswith("win") and shutil.which("w32tm"):
+        rc, out = await _run_cmd(
+            ["w32tm", "/stripchart", f"/computer:{ntp_server}", "/dataonly", "/samples:1"],
+            timeout=6.0,
+        )
+        if rc == 0:
+            offset = parse_w32tm_stripchart(out)
+            if offset is not None:
+                return ClockDriftSample(ts_ns, mono_ns, "w32tm", offset)
+
+    try:
+        offset = await asyncio.to_thread(_sntp_query_sync, ntp_server, 3.0)
+        return ClockDriftSample(ts_ns, mono_ns, f"sntp:{ntp_server}", offset)
+    except Exception as exc:
+        log.warning("clock_drift_probe_failed", server=ntp_server, error=str(exc))
+        return ClockDriftSample(ts_ns, mono_ns, f"sntp:{ntp_server}", None, str(exc))
+
+
+async def probe_endpoint_latencies(
+    session: aiohttp.ClientSession,
+    config: AppConfig,
+) -> list[LatencyProbeSample]:
+    """Measure HTTP round-trip latency to configured public endpoints."""
+    targets = [
+        ("polymarket_gamma", f"{config.polymarket.gamma_base_url.rstrip('/')}/events?limit=1"),
+        ("polymarket_clob", f"{config.polymarket.clob_base_url.rstrip('/')}/time"),
+        ("binance_rest", f"{config.binance.rest_base_url.rstrip('/')}/api/v3/time"),
+    ]
+    samples: list[LatencyProbeSample] = []
+    for name, url in targets:
+        ts_ns, t0 = now_ns()
+        try:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=8.0)) as resp:
+                await resp.read()
+                t1 = time.monotonic_ns()
+                rtt_ms = (t1 - t0) / 1_000_000.0
+                samples.append(
+                    LatencyProbeSample(
+                        ts_ns=ts_ns,
+                        monotonic_ns=t1,
+                        region=config.region,
+                        target=name,
+                        rtt_ms=rtt_ms,
+                        status_code=resp.status,
+                    )
+                )
+        except Exception as exc:
+            t1 = time.monotonic_ns()
+            samples.append(
+                LatencyProbeSample(
+                    ts_ns=ts_ns,
+                    monotonic_ns=t1,
+                    region=config.region,
+                    target=name,
+                    rtt_ms=None,
+                    status_code=None,
+                    error=str(exc),
+                )
+            )
+    return samples

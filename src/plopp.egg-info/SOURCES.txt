@@ -1,0 +1,9 @@
+pyproject.toml
+src/plopp/__init__.py
+src/plopp/config.py
+src/plopp.egg-info/PKG-INFO
+src/plopp.egg-info/SOURCES.txt
+src/plopp.egg-info/dependency_links.txt
+src/plopp.egg-info/entry_points.txt
+src/plopp.egg-info/requires.txt
+src/plopp.egg-info/top_level.txt
