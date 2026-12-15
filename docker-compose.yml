@@ -1,0 +1,27 @@
+services:
+  recorder:
+    build: .
+    container_name: plopp-recorder
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PLOPP_REGION=${PLOPP_REGION:-eu-north-se-vps}
+      - PLOPP_LOG_FORMAT=${PLOPP_LOG_FORMAT:-json}
+      - PLOPP_TELEMETRY__DASHBOARD_HOST=0.0.0.0
+      - PLOPP_TELEMETRY__DASHBOARD_PORT=8787
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./data:/app/data
+      - ./backups:/app/backups
+      - ./config:/app/config:ro
+    # Note for VPS deployment:
+    # Ensure chrony/systemd-timesyncd is running on the host so container wall-clock
+    # stays NTP-synced; clock_drift probes also fall back to SNTP UDP against pool.ntp.org.
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "25m"
+        max-file: "5"

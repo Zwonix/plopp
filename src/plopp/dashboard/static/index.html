@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PLOPP · Live Microstructure</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span id="live-beacon" class="beacon"></span>
+        <span class="brand-name">PLOPP</span>
+        <span class="chip chip-dim">READ-ONLY</span>
+      </div>
+      <div class="ticker-strip mono">
+        <span class="ticker-item">
+          <span class="lbl">BTC</span>
+          <strong id="top-btc" class="val">--</strong>
+        </span>
+        <span class="sep"></span>
+        <span class="ticker-item">
+          <span class="lbl">STRIKE</span>
+          <strong id="top-strike" class="val">--</strong>
+        </span>
+        <span id="top-basis" class="chip chip-dim">--</span>
+      </div>
+    </div>
+
+    <div class="topbar-center">
+      <div class="ring-timer" title="Active 15m window countdown">
+        <svg class="ring-svg" viewBox="0 0 36 36">
+          <circle class="ring-track" cx="18" cy="18" r="15"></circle>
+          <circle id="ring-progress" class="ring-fill" cx="18" cy="18" r="15" stroke-dasharray="94.25" stroke-dashoffset="0"></circle>
+        </svg>
+        <span id="top-countdown" class="mono ring-text">--:--</span>
+      </div>
+      <span id="top-slug" class="slug-pill mono">--</span>
+    </div>
+
+    <div class="topbar-right">
+      <span id="region-chip" class="chip chip-dim mono">--</span>
+      <span id="utc-clock" class="chip chip-dim mono">--:--:--</span>
+      <div class="view-switch">
+        <button class="view-btn active" data-view="live">Live</button>
+        <button class="view-btn" data-view="history">History <span id="gap-badge" class="mini-badge">0</span></button>
+      </div>
+      <button id="pause-btn" class="icon-btn" title="Pause / Resume stream">&#10074;&#10074;</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- PRIMARY LIVE COCKPIT -->
+    <section id="view-live" class="view active">
+      <div class="cockpit-grid">
+        <!-- LEFT COLUMN: ALL LIVE GRAPHS -->
+        <div class="col-charts">
+          <!-- Hero Chart -->
+          <div class="glass card hero-card">
+            <div class="card-bar">
+              <div class="card-title">
+                <span>Spot vs. Odds</span>
+                <span id="stream-state" class="chip chip-live">SSE</span>
+              </div>
+              <div class="legend mono">
+                <span><i class="dot dot-cyan"></i>BTC Spot</span>
+                <span><i class="dot dot-amber"></i>Strike</span>
+                <span><i class="dot dot-emerald"></i>Up %</span>
+              </div>
+            </div>
+            <div class="canvas-box hero-box">
+              <canvas id="hero-chart"></canvas>
+              <div id="hero-empty" class="empty-overlay">Connecting live stream...</div>
+              <div id="hero-tip" class="tip hidden mono"></div>
+            </div>
+          </div>
+
+          <!-- Mini Graphs Row -->
+          <div class="mini-graphs">
+            <div class="glass card mini-card">
+              <div class="card-bar">
+                <div class="card-title"><span>Depth Wall</span></div>
+                <div class="seg" id="depth-source-seg">
+                  <button class="seg-btn active" data-src="poly">Poly</button>
+                  <button class="seg-btn" data-src="binance">Binance</button>
+                </div>
+              </div>
+              <div class="canvas-box mini-box">
+                <canvas id="depth-chart"></canvas>
+                <div id="depth-empty" class="empty-overlay">Waiting for L2...</div>
+              </div>
+            </div>
+
+            <div class="glass card mini-card">
+              <div class="card-bar">
+                <div class="card-title"><span>Feed Pulse</span></div>
+                <span id="pulse-rate-num" class="mono accent-cyan">0.0 msg/s</span>
+              </div>
+              <div class="canvas-box mini-box">
+                <canvas id="pulse-chart"></canvas>
+                <div id="pulse-empty" class="empty-overlay">Sampling...</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- RIGHT COLUMN: ODDS, L2 LADDER, TAPE -->
+        <div class="col-side">
+          <!-- UP / DOWN Tug-of-War -->
+          <div class="glass card odds-card">
+            <div class="odds-nums mono">
+              <div class="odds-col">
+                <span class="lbl">UP</span>
+                <strong id="odds-up" class="big-num text-emerald">--%</strong>
+              </div>
+              <div class="odds-mid">
+                <span id="odds-spread" class="chip chip-dim">--</span>
+                <span id="odds-fee" class="chip chip-dim">--</span>
+              </div>
+              <div class="odds-col right">
+                <span class="lbl">DOWN</span>
+                <strong id="odds-down" class="big-num text-rose">--%</strong>
+              </div>
+            </div>
+            <div class="tug-track">
+              <div id="tug-up" class="tug-up" style="width: 50%"></div>
+              <div id="tug-down" class="tug-down" style="width: 50%"></div>
+              <div id="tug-marker" class="tug-marker" style="left: 50%"></div>
+            </div>
+          </div>
+
+          <!-- L2 Book Ladder -->
+          <div class="glass card book-card">
+            <div class="card-bar">
+              <div class="seg" id="book-venue-seg">
+                <button class="seg-btn active" data-venue="poly">Polymarket</button>
+                <button class="seg-btn" data-venue="binance">Binance</button>
+              </div>
+              <div class="book-controls">
+                <select id="poly-mkt-sel" class="sel mono"></select>
+                <div class="seg" id="book-outcome-seg">
+                  <button class="seg-btn active" data-out="Up">Up</button>
+                  <button class="seg-btn" data-out="Down">Dn</button>
+                </div>
+              </div>
+            </div>
+            <div id="ladder-wrap" class="ladder mono">
+              <div class="empty-overlay">Waiting for book...</div>
+            </div>
+          </div>
+
+          <!-- Live Trade Tape -->
+          <div class="glass card tape-card">
+            <div class="card-bar">
+              <div class="card-title"><span>Tape</span></div>
+              <div class="seg" id="tape-seg">
+                <button class="seg-btn active" data-src="all">All</button>
+                <button class="seg-btn" data-src="polymarket">Poly</button>
+                <button class="seg-btn" data-src="binance">Bin</button>
+              </div>
+            </div>
+            <div id="tape-list" class="tape-list mono">
+              <div class="empty-overlay">Waiting for prints...</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- BOTTOM VISUAL TELEMETRY DOCK -->
+      <div class="dock-grid">
+        <div class="glass dock-card">
+          <div class="dock-lbl">FEEDS</div>
+          <div id="dock-feeds" class="dock-feeds mono"></div>
+        </div>
+
+        <div class="glass dock-card">
+          <div class="dock-lbl">LATENCY (RTT)</div>
+          <div id="dock-latency" class="dock-meters mono"></div>
+        </div>
+
+        <div class="glass dock-card">
+          <div class="dock-head">
+            <span class="dock-lbl">CLOCK SYNC</span>
+            <span id="dock-drift-val" class="mono chip chip-dim">-- ms</span>
+          </div>
+          <div class="gauge-wrap">
+            <div class="gauge-zone"></div>
+            <div class="gauge-zero"></div>
+            <div id="gauge-needle" class="gauge-needle" style="left: 50%"></div>
+          </div>
+          <div class="gauge-scale mono"><span>-50ms</span><span>0</span><span>+50ms</span></div>
+        </div>
+
+        <div class="glass dock-card dock-storage">
+          <svg class="donut-svg" viewBox="0 0 36 36">
+            <circle class="ring-track" cx="18" cy="18" r="14"></circle>
+            <circle id="disk-donut" class="donut-fill" cx="18" cy="18" r="14" stroke-dasharray="87.96" stroke-dashoffset="87.96"></circle>
+            <text id="disk-pct-txt" x="18" y="21" text-anchor="middle" class="donut-txt mono">--%</text>
+          </svg>
+          <div class="storage-meta mono">
+            <div id="dock-rows" class="storage-big">-- rows</div>
+            <div id="dock-sub" class="storage-sub">-- MB · 0 dropped</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECONDARY HISTORY VIEW -->
+    <section id="view-history" class="view">
+      <div class="glass card">
+        <div class="card-bar">
+          <div class="card-title"><span>Resolved Outcome Ribbon</span></div>
+          <span id="hist-mkt-count" class="chip chip-dim mono">0 markets</span>
+        </div>
+        <div id="outcome-ribbon" class="outcome-ribbon mono"></div>
+      </div>
+
+      <div class="hist-grid">
+        <div class="glass card">
+          <div class="card-bar"><div class="card-title"><span>Markets</span></div></div>
+          <div class="scroll-box">
+            <table class="tbl mono">
+              <thead><tr><th>Window</th><th class="r">Strike</th><th class="r">Final</th><th class="r">Delta</th><th>Win</th></tr></thead>
+              <tbody id="hist-markets-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="glass card">
+          <div class="card-bar">
+            <div class="card-title"><span>Gap Audit</span></div>
+            <input id="gap-search" class="inp mono" type="search" placeholder="Filter...">
+          </div>
+          <div class="scroll-box">
+            <table class="tbl mono">
+              <thead><tr><th>UTC</th><th>Feed</th><th>Reason</th><th class="r">ms</th><th>Details</th></tr></thead>
+              <tbody id="hist-gaps-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="hist-grid">
+        <div class="glass card">
+          <div class="card-bar"><div class="card-title"><span>Fee Snapshots</span></div></div>
+          <div class="scroll-box short">
+            <table class="tbl mono">
+              <thead><tr><th>UTC</th><th>Slug</th><th>Type</th><th class="r">Base</th><th class="r">Rate</th></tr></thead>
+              <tbody id="hist-fees-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="glass card">
+          <div class="card-bar"><div class="card-title"><span>Parquet Partitions</span></div></div>
+          <div class="scroll-box short">
+            <table class="tbl mono">
+              <thead><tr><th>Source</th><th>Table</th><th class="r">Files</th><th class="r">MB</th></tr></thead>
+              <tbody id="hist-parts-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

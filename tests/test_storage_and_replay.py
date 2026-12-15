@@ -1,0 +1,221 @@
+"""Unit tests for append-only Parquet partitioning, SQLite metadata, and chronological replay."""
+
+import polars as pl
+import pytest
+
+from plopp.config import StorageConfig
+from plopp.replay.replayer import MarketDataReplayer
+from plopp.storage.backup import create_backup
+from plopp.storage.metadata_db import MetadataDB
+from plopp.storage.parquet_writer import ParquetBatchWriter
+
+
+@pytest.mark.asyncio
+async def test_parquet_append_only_and_polars_scan(tmp_data_dir):
+    raw_dir = tmp_data_dir / "raw"
+    cfg = StorageConfig(batch_size=2, flush_interval_seconds=0.1)
+
+    # First writer run
+    w1 = ParquetBatchWriter(raw_dir, cfg, run_id="run11111")
+    w1.start()
+    w1.enqueue_nowait(
+        "binance",
+        "binance_trades",
+        {
+            "recv_ts_ns": 1_797_374_100_000_000_000,
+            "monotonic_ns": 10,
+            "exchange_ts_ms": 1797374100000,
+            "trade_ts_ms": 1797374100000,
+            "local_seq": 1,
+            "symbol": "BTCUSDT",
+            "agg_trade_id": 100,
+            "first_trade_id": 100,
+            "last_trade_id": 100,
+            "price": 45000.0,
+            "quantity": 0.5,
+            "is_buyer_maker": False,
+        },
+    )
+    await w1.close()
+
+    files_after_run1 = list(raw_dir.rglob("*.parquet"))
+    assert len(files_after_run1) == 1
+
+    # Second writer run appends a NEW part file and never overwrites run1's file
+    w2 = ParquetBatchWriter(raw_dir, cfg, run_id="run22222")
+    w2.start()
+    w2.enqueue_nowait(
+        "binance",
+        "binance_trades",
+        {
+            "recv_ts_ns": 1_797_374_101_000_000_000,
+            "monotonic_ns": 20,
+            "exchange_ts_ms": 1797374101000,
+            "trade_ts_ms": 1797374101000,
+            "local_seq": 1,
+            "symbol": "BTCUSDT",
+            "agg_trade_id": 101,
+            "first_trade_id": 101,
+            "last_trade_id": 101,
+            "price": 45010.0,
+            "quantity": 0.25,
+            "is_buyer_maker": True,
+        },
+    )
+    await w2.close()
+
+    files_after_run2 = list(raw_dir.rglob("*.parquet"))
+    assert len(files_after_run2) == 2
+    assert files_after_run1[0] in files_after_run2
+
+    df = pl.read_parquet(str(raw_dir / "source=binance/table=binance_trades/date=*/*.parquet"))
+    assert df.height == 2
+    assert sorted(df["agg_trade_id"].to_list()) == [100, 101]
+
+
+@pytest.mark.asyncio
+async def test_replayer_merges_multiple_sources_in_order(tmp_data_dir):
+    raw_dir = tmp_data_dir / "raw"
+    cfg = StorageConfig(batch_size=10, flush_interval_seconds=0.1)
+    writer = ParquetBatchWriter(raw_dir, cfg, run_id="rep00001")
+    writer.start()
+
+    writer.enqueue_nowait(
+        "binance",
+        "binance_trades",
+        {
+            "recv_ts_ns": 300,
+            "monotonic_ns": 3,
+            "exchange_ts_ms": 1,
+            "trade_ts_ms": 1,
+            "local_seq": 1,
+            "symbol": "BTCUSDT",
+            "agg_trade_id": 1,
+            "first_trade_id": 1,
+            "last_trade_id": 1,
+            "price": 45000.0,
+            "quantity": 1.0,
+            "is_buyer_maker": False,
+        },
+    )
+    writer.enqueue_nowait(
+        "polymarket",
+        "polymarket_trades",
+        {
+            "recv_ts_ns": 100,
+            "monotonic_ns": 1,
+            "exchange_ts_ms": 1,
+            "local_seq": 1,
+            "market_slug": "btc-updown-15m-100",
+            "condition_id": "0x1",
+            "asset_id": "a1",
+            "outcome": "Up",
+            "side": "BUY",
+            "price": 0.55,
+            "size": 10.0,
+            "fee_rate_bps": 1000.0,
+        },
+    )
+    writer.enqueue_nowait(
+        "system",
+        "system_gap_events",
+        {
+            "recv_ts_ns": 200,
+            "monotonic_ns": 2,
+            "feed": "binance_spot",
+            "stream": "depth",
+            "reason": "sequence_gap",
+            "expected_seq": 10,
+            "actual_seq": 12,
+            "gap_duration_ms": None,
+            "details": "test",
+        },
+    )
+    await writer.close()
+
+    replayer = MarketDataReplayer(raw_dir)
+    events = [ev async for ev in replayer.stream(speed=0.0)]
+    assert [e.recv_ts_ns for e in events] == [100, 200, 300]
+    assert [e.table for e in events] == ["polymarket_trades", "system_gap_events", "binance_trades"]
+    assert [e.is_gap_marker for e in events] == [False, True, False]
+
+    # Verify backup archive creation on that UTC date partition (1970-01-01)
+    archive = create_backup(
+        raw_dir=raw_dir,
+        metadata_db_path=tmp_data_dir / "missing.sqlite",
+        backup_dir=tmp_data_dir / "backups",
+        target_date="1970-01-01",
+    )
+    assert archive.exists()
+
+
+@pytest.mark.asyncio
+async def test_metadata_db_upsert_and_unresolved_resume(tmp_data_dir):
+    db = MetadataDB(tmp_data_dir / "meta.sqlite")
+    await db.connect()
+
+    await db.upsert_market(
+        {
+            "condition_id": "0xc1",
+            "market_id": "1",
+            "slug": "btc-updown-15m-900",
+            "asset": "btc",
+            "timeframe": "15m",
+            "question": "BTC Up?",
+            "description": "desc",
+            "resolution_source": "chainlink",
+            "price_to_beat": 45000.0,
+            "final_price": None,
+            "event_start_time": "2026-12-15T00:00:00Z",
+            "end_date": "2026-12-15T00:15:00Z",
+            "outcomes": ["Up", "Down"],
+            "clob_token_ids": ["t1", "t2"],
+            "tick_size": 0.01,
+            "min_order_size": 5.0,
+            "fees_enabled": True,
+            "fee_type": "crypto_btc_5m_15m_fees",
+            "closed": False,
+            "resolution_status": "active",
+            "winning_outcome": None,
+            "discovered_ts_ns": 100,
+            "resolved_ts_ns": None,
+            "updated_ts_ns": 100,
+            "raw_json": "{}",
+        }
+    )
+    unresolved = await db.get_unresolved_markets()
+    assert len(unresolved) == 1
+
+    # Update to resolved
+    await db.upsert_market(
+        {
+            "condition_id": "0xc1",
+            "market_id": "1",
+            "slug": "btc-updown-15m-900",
+            "asset": "btc",
+            "timeframe": "15m",
+            "question": "BTC Up?",
+            "description": "desc",
+            "resolution_source": "chainlink",
+            "price_to_beat": 45000.0,
+            "final_price": 45100.0,
+            "event_start_time": "2026-12-15T00:00:00Z",
+            "end_date": "2026-12-15T00:15:00Z",
+            "outcomes": ["Up", "Down"],
+            "clob_token_ids": ["t1", "t2"],
+            "tick_size": 0.01,
+            "min_order_size": 5.0,
+            "fees_enabled": True,
+            "fee_type": "crypto_btc_5m_15m_fees",
+            "closed": True,
+            "resolution_status": "resolved",
+            "winning_outcome": "Up",
+            "discovered_ts_ns": 100,
+            "resolved_ts_ns": 200,
+            "updated_ts_ns": 200,
+            "raw_json": "{}",
+        }
+    )
+    unresolved_after = await db.get_unresolved_markets()
+    assert len(unresolved_after) == 0
+    await db.close()

@@ -1,0 +1,364 @@
+"""Top-level async recorder orchestrator with telemetry, alerts, dashboard, and graceful shutdown."""
+
+from __future__ import annotations
+
+import asyncio
+import signal
+import sys
+import uuid
+from typing import Any
+
+import aiohttp
+import structlog
+from aiohttp import web
+
+from plopp.config import AppConfig
+from plopp.dashboard.live_state import LiveStateHub
+from plopp.dashboard.quality import create_dashboard_app
+from plopp.feeds.binance_spot import BinanceSpotFeed
+from plopp.feeds.polymarket_clob import PolymarketClobFeed
+from plopp.feeds.polymarket_discovery import PolymarketDiscovery
+from plopp.storage.metadata_db import MetadataDB
+from plopp.storage.parquet_writer import ParquetBatchWriter
+from plopp.telemetry.alerts import AlertManager, check_disk_usage
+from plopp.telemetry.clock import now_ns, probe_clock_drift, probe_endpoint_latencies
+
+log = structlog.get_logger(__name__)
+
+
+class RecorderOrchestrator:
+    """Runs Milestone 1 feeds, storage, telemetry, alerts, and dashboard together."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        duration_seconds: float | None = None,
+        enable_dashboard: bool = True,
+    ) -> None:
+        self._cfg = config
+        self._duration = duration_seconds
+        self._enable_dashboard = enable_dashboard
+        self._run_id = uuid.uuid4().hex
+        self._stop_event = asyncio.Event()
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+    def _install_signal_handlers(self, loop: asyncio.AbstractEventLoop) -> None:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, self.request_stop)
+            except NotImplementedError:
+                # Windows event loops do not implement add_signal_handler
+                def _win_handler(_signum: int, _frame: Any) -> None:
+                    loop.call_soon_threadsafe(self.request_stop)
+
+                signal.signal(sig, _win_handler)
+
+    async def _telemetry_loop(
+        self,
+        *,
+        session: aiohttp.ClientSession,
+        db: MetadataDB,
+        writer: ParquetBatchWriter,
+        alerts: AlertManager,
+        feeds: list[Any],
+    ) -> None:
+        last_drift = 0.0
+        last_latency = 0.0
+        last_disk = 0.0
+        loop = asyncio.get_running_loop()
+
+        while not self._stop_event.is_set():
+            now_m = loop.time()
+
+            # 1. Clock drift probe
+            if (now_m - last_drift) >= self._cfg.telemetry.clock_drift_poll_seconds:
+                last_drift = now_m
+                sample = await probe_clock_drift(self._cfg.telemetry.ntp_server)
+                await db.insert_clock_drift(
+                    {
+                        "ts_ns": sample.ts_ns,
+                        "source": sample.source,
+                        "offset_ms": sample.offset_ms,
+                        "error": sample.error,
+                    }
+                )
+                if sample.offset_ms is not None:
+                    writer.enqueue_nowait(
+                        "system",
+                        "system_telemetry",
+                        {
+                            "recv_ts_ns": sample.ts_ns,
+                            "monotonic_ns": sample.monotonic_ns,
+                            "metric_type": "clock_drift_ms",
+                            "region": self._cfg.region,
+                            "target": sample.source,
+                            "value": sample.offset_ms,
+                            "unit": "ms",
+                            "details": sample.error,
+                        },
+                    )
+                    if abs(sample.offset_ms) > self._cfg.telemetry.clock_drift_warn_ms:
+                        await alerts.send(
+                            "clock_drift",
+                            "Clock drift threshold exceeded",
+                            f"offset={sample.offset_ms:.2f}ms source={sample.source}",
+                            severity="WARN",
+                        )
+
+            # 2. Endpoint RTT latency probes
+            if (now_m - last_latency) >= self._cfg.telemetry.latency_probe_interval_seconds:
+                last_latency = now_m
+                probes = await probe_endpoint_latencies(session, self._cfg)
+                for p in probes:
+                    await db.insert_latency_probe(
+                        {
+                            "ts_ns": p.ts_ns,
+                            "region": p.region,
+                            "target": p.target,
+                            "rtt_ms": p.rtt_ms,
+                            "status_code": p.status_code,
+                            "error": p.error,
+                        }
+                    )
+                    if p.rtt_ms is not None:
+                        writer.enqueue_nowait(
+                            "system",
+                            "system_telemetry",
+                            {
+                                "recv_ts_ns": p.ts_ns,
+                                "monotonic_ns": p.monotonic_ns,
+                                "metric_type": "endpoint_rtt_ms",
+                                "region": p.region,
+                                "target": p.target,
+                                "value": p.rtt_ms,
+                                "unit": "ms",
+                                "details": f"status={p.status_code}",
+                            },
+                        )
+
+            # 3. Disk usage monitor
+            if (now_m - last_disk) >= self._cfg.telemetry.disk_poll_seconds:
+                last_disk = now_m
+                disk = check_disk_usage(self._cfg.data_dir)
+                ts_ns, mono_ns = now_ns()
+                writer.enqueue_nowait(
+                    "system",
+                    "system_telemetry",
+                    {
+                        "recv_ts_ns": ts_ns,
+                        "monotonic_ns": mono_ns,
+                        "metric_type": "disk_usage_pct",
+                        "region": self._cfg.region,
+                        "target": disk.path,
+                        "value": disk.used_percent,
+                        "unit": "percent",
+                        "details": f"free_gb={disk.free_bytes / (1024**3):.2f}",
+                    },
+                )
+                if disk.used_percent >= self._cfg.telemetry.disk_crit_percent:
+                    await alerts.send(
+                        "disk_crit",
+                        "Disk usage CRITICAL",
+                        f"{disk.used_percent:.1f}% used on {disk.path}",
+                        severity="CRIT",
+                    )
+                elif disk.used_percent >= self._cfg.telemetry.disk_warn_percent:
+                    await alerts.send(
+                        "disk_warn",
+                        "Disk usage warning",
+                        f"{disk.used_percent:.1f}% used on {disk.path}",
+                        severity="WARN",
+                    )
+
+            # 4. Feed heartbeats + outage alerts
+            ts_ns, _ = now_ns()
+            for feed in feeds:
+                st = feed.stats
+                await db.upsert_feed_heartbeat(
+                    feed=st.feed,
+                    connected=st.connected,
+                    uptime_seconds=st.current_uptime_seconds(),
+                    total_messages=st.total_messages,
+                    gap_count=st.gap_count,
+                    last_msg_ts_ns=st.last_msg_ts_ns,
+                    last_exchange_ts_ms=st.last_exchange_ts_ms,
+                    updated_ts_ns=ts_ns,
+                )
+                outage_s = st.current_outage_seconds()
+                if outage_s > self._cfg.telemetry.outage_alert_seconds and st.connect_count > 0:
+                    await alerts.send(
+                        f"outage:{st.feed}",
+                        f"Feed outage: {st.feed}",
+                        f"Disconnected for {outage_s:.1f}s (gaps={st.gap_count})",
+                        severity="WARN",
+                    )
+
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
+
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        self._install_signal_handlers(loop)
+
+        self._cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        db = MetadataDB(self._cfg.metadata_db_path)
+        await db.connect()
+
+        writer = ParquetBatchWriter(
+            self._cfg.raw_data_dir,
+            self._cfg.storage,
+            run_id=self._run_id,
+        )
+        writer.start()
+
+        start_ts_ns, _ = now_ns()
+        await db.record_run_start(
+            self._run_id,
+            self._cfg.region,
+            start_ts_ns,
+            self._cfg.model_dump_json(),
+        )
+
+        connector = aiohttp.TCPConnector(limit=32)
+        headers = {"User-Agent": "plopp-readonly-recorder/0.1"}
+        runner: web.AppRunner | None = None
+        clean_shutdown = True
+
+        try:
+            async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
+                alerts = AlertManager(self._cfg.alerts, session=session)
+                live_state = LiveStateHub(run_id=self._run_id, region=self._cfg.region)
+
+                clob_feed = PolymarketClobFeed(
+                    config=self._cfg.polymarket,
+                    session=session,
+                    db=db,
+                    writer=writer,
+                    live_state=live_state,
+                )
+                discovery = PolymarketDiscovery(
+                    config=self._cfg.polymarket,
+                    session=session,
+                    db=db,
+                    writer=writer,
+                    on_tokens_changed=clob_feed.update_tokens,
+                    live_state=live_state,
+                )
+                binance_feed = BinanceSpotFeed(
+                    config=self._cfg.binance,
+                    session=session,
+                    db=db,
+                    writer=writer,
+                    live_state=live_state,
+                )
+                live_state.attach(
+                    clob_feed=clob_feed,
+                    binance_feed=binance_feed,
+                    discovery=discovery,
+                    writer=writer,
+                    queue_maxsize=self._cfg.storage.queue_maxsize,
+                )
+
+                if self._enable_dashboard:
+                    dash_app = create_dashboard_app(self._cfg, live_state=live_state)
+                    runner = web.AppRunner(dash_app)
+                    await runner.setup()
+                    site = web.TCPSite(
+                        runner,
+                        self._cfg.telemetry.dashboard_host,
+                        self._cfg.telemetry.dashboard_port,
+                    )
+                    await site.start()
+                    log.info(
+                        "dashboard_started",
+                        url=f"http://{self._cfg.telemetry.dashboard_host}:{self._cfg.telemetry.dashboard_port}",
+                    )
+
+                async def _live_sampler() -> None:
+                    while not self._stop_event.is_set():
+                        live_state.sample_1hz()
+                        try:
+                            await asyncio.wait_for(self._stop_event.wait(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            pass
+
+                tasks = [
+                    asyncio.create_task(discovery.run(), name="polymarket-discovery"),
+                    asyncio.create_task(clob_feed.run(), name="polymarket-clob"),
+                    asyncio.create_task(binance_feed.run(), name="binance-spot"),
+                    asyncio.create_task(_live_sampler(), name="live-state-sampler"),
+                    asyncio.create_task(
+                        self._telemetry_loop(
+                            session=session,
+                            db=db,
+                            writer=writer,
+                            alerts=alerts,
+                            feeds=[clob_feed, binance_feed],
+                        ),
+                        name="telemetry-loop",
+                    ),
+                ]
+
+                log.info(
+                    "recorder_started",
+                    run_id=self._run_id,
+                    region=self._cfg.region,
+                    duration_seconds=self._duration,
+                )
+
+                if self._duration is not None:
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=self._duration)
+                    except asyncio.TimeoutError:
+                        log.info("recorder_duration_elapsed", duration_seconds=self._duration)
+                        self._stop_event.set()
+                else:
+                    await self._stop_event.wait()
+
+                log.info("recorder_stopping")
+                discovery.stop()
+                clob_feed.stop()
+                binance_feed.stop()
+
+                # Final heartbeat snapshot before cancelling tasks
+                ts_ns, _ = now_ns()
+                for feed in (clob_feed, binance_feed):
+                    st = feed.stats
+                    await db.upsert_feed_heartbeat(
+                        feed=st.feed,
+                        connected=st.connected,
+                        uptime_seconds=st.current_uptime_seconds(),
+                        total_messages=st.total_messages,
+                        gap_count=st.gap_count,
+                        last_msg_ts_ns=st.last_msg_ts_ns,
+                        last_exchange_ts_ms=st.last_exchange_ts_ms,
+                        updated_ts_ns=ts_ns,
+                    )
+
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        except Exception as exc:
+            clean_shutdown = False
+            log.exception("recorder_fatal_error", error=str(exc))
+            raise
+        finally:
+            if runner is not None:
+                await runner.cleanup()
+            await writer.close()
+            stop_ts_ns, _ = now_ns()
+            await db.record_run_stop(self._run_id, stop_ts_ns, clean_shutdown=clean_shutdown)
+            await db.close()
+            log.info(
+                "recorder_stopped",
+                run_id=self._run_id,
+                parquet_rows=writer.total_written,
+                parquet_files=writer.total_files,
+                dropped_rows=writer.dropped_rows,
+            )

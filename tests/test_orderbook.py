@@ -1,0 +1,96 @@
+"""Unit tests for L2 order book reconstruction (Polymarket & Binance)."""
+
+from plopp.orderbook import BinanceOrderBook, L2OrderBook, PolymarketBook
+
+
+def test_l2_book_sorts_unsorted_rest_snapshot_and_deletes_zero():
+    book = L2OrderBook()
+    # Polymarket REST returns bids ascending (0.01 -> 0.48); book must sort descending!
+    book.apply_snapshot(
+        bids=[(0.01, 100.0), (0.48, 50.0), (0.30, 20.0)],
+        asks=[(0.55, 80.0), (0.51, 10.0), (0.99, 200.0)],
+    )
+    assert book.best_bid() == 0.48
+    assert book.best_ask() == 0.51
+    assert abs(book.mid_price() - 0.495) < 1e-9
+    assert abs(book.spread() - 0.03) < 1e-9
+
+    top_bids, top_asks = book.top_n(2)
+    assert [x["price"] for x in top_bids] == [0.48, 0.30]
+    assert [x["price"] for x in top_asks] == [0.51, 0.55]
+
+    # Zero size removes level
+    book.apply_level("BUY", 0.48, 0.0)
+    assert book.best_bid() == 0.30
+
+
+def test_polymarket_book_price_change_replaces_size_and_validates_top():
+    pb = PolymarketBook("token-up", tick_size=0.01)
+    pb.apply_book_snapshot(
+        bids=[(0.40, 100.0), (0.45, 50.0)],
+        asks=[(0.50, 60.0), (0.55, 120.0)],
+        book_hash="h1",
+        exchange_ts_ms=1000,
+    )
+    err = pb.apply_price_change(
+        side="BUY",
+        price=0.47,
+        size=25.0,
+        reported_best_bid=0.47,
+        reported_best_ask=0.50,
+        book_hash="h2",
+    )
+    assert err is None
+    assert pb.book.best_bid() == 0.47
+    assert pb.book.bids[0.47] == 25.0
+
+    # Replace size (not additive) and remove level
+    err = pb.apply_price_change(
+        side="BUY",
+        price=0.47,
+        size=0.0,
+        reported_best_bid=0.45,
+        reported_best_ask=0.50,
+    )
+    assert err is None
+    assert pb.book.best_bid() == 0.45
+
+    # Stale price_change older than snapshot timestamp (1000) is ignored
+    err_stale = pb.apply_price_change(
+        side="BUY",
+        price=0.49,
+        size=10.0,
+        reported_best_bid=0.49,
+        reported_best_ask=0.50,
+        exchange_ts_ms=999,
+    )
+    assert err_stale is None
+    assert pb.book.best_bid() == 0.45
+
+
+def test_binance_buffered_sync_happy_path_and_stale_snapshot():
+    bb = BinanceOrderBook("BTCUSDT")
+    # Buffer events arriving before REST snapshot
+    bb.buffer_depth_update({"U": 100, "u": 102, "b": [["50000", "1.0"]], "a": []})
+    bb.buffer_depth_update({"U": 103, "u": 105, "b": [["50001", "2.0"]], "a": [["50010", "1.5"]]})
+
+    # Stale REST snapshot (lastUpdateId=98 -> 100 > 98+1)
+    status_old = bb.apply_rest_snapshot(
+        last_update_id=98,
+        bids=[(49999.0, 5.0)],
+        asks=[(50011.0, 5.0)],
+    )
+    assert status_old == "snapshot_too_old"
+    assert bb.synced is False
+
+    # Valid REST snapshot (lastUpdateId=101 -> overlaps [100, 102] cleanly)
+    status_ok = bb.apply_rest_snapshot(
+        last_update_id=101,
+        bids=[(49999.0, 5.0)],
+        asks=[(50011.0, 5.0)],
+    )
+    assert status_ok == "synced"
+    assert bb.synced is True
+    assert bb.last_update_id == 105
+    assert bb.book.best_bid() == 50001.0
+    assert bb.book.best_ask() == 50010.0
