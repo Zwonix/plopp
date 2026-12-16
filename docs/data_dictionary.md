@@ -108,10 +108,22 @@ WAL-enabled SQLite database for fast relational queries, crash recovery, and the
 - `markets`: `condition_id` (PK), `market_id`, `slug`, `asset`, `timeframe`, `question`, `description`, `resolution_source`, `price_to_beat`, `final_price`, `event_start_time`, `end_date`, `outcomes_json`, `clob_token_ids_json`, `tick_size`, `min_order_size`, `fees_enabled`, `fee_type`, `closed`, `resolution_status`, `winning_outcome`, `discovered_ts_ns`, `resolved_ts_ns`, `updated_ts_ns`, `raw_json`
 - `fee_snapshots`: `id` (PK), `captured_ts_ns`, `market_slug`, `condition_id`, `token_id`, `fee_type`, `taker_base_fee`, `maker_base_fee`, `rebates_share_bps`, `clob_base_fee`, `fee_schedule_json`
 - `gap_events`: mirrored index of `system_gap_events`
-- `latency_probes`: `id`, `ts_ns`, `region`, `target`, `rtt_ms`, `status_code`, `error`
-- `clock_drift`: `id`, `ts_ns`, `source`, `offset_ms`, `error`
+- `latency_probes`: `id`, `ts_ns`, `region`, `target`, `rtt_ms`, `status_code`, `error` (indexed by `idx_latency_probes_ts` on `(ts_ns, target)`)
+- `clock_drift`: `id`, `ts_ns`, `source`, `offset_ms`, `error` (indexed by `idx_clock_drift_ts` on `(ts_ns)`)
 - `feed_heartbeats`: `feed` (PK), `connected`, `uptime_seconds`, `total_messages`, `gap_count`, `last_msg_ts_ns`, `last_exchange_ts_ms`, `updated_ts_ns`
 - `recorder_runs`: `run_id` (PK), `region`, `started_ts_ns`, `stopped_ts_ns`, `clean_shutdown`, `config_json`
+
+---
+
+## 3b. Research Experiment & Registry Database (`research_out/experiments.sqlite`)
+
+WAL-enabled SQLite database enforcing Hypothesis Pre-Registration, Forward-Holdout access control, and reproducible Phase 2 simulation logs (`PRAGMA journal_mode=WAL`):
+- `hypotheses`: `hypothesis_id` (PK), `title`, `module`, `description`, `is_primary` (`INTEGER`), `registered_utc`
+- `global_counters`: `name` (PK, e.g. `'global_trials'`), `value` (`INTEGER` incremented atomically per completed experiment for Deflated Sharpe / multiple-testing tracking)
+- `holdout_state`: `dataset_key` (PK), `freeze_ts_ns` (`INTEGER`), `consumed` (`INTEGER`), `unlocked_utc`, `reason`
+- `data_access_log`: `id` (PK), `ts_utc`, `caller`, `start_ts_ns`, `end_ts_ns`, `freeze_ts_ns`, `holdout_requested` (`INTEGER`), `allowed` (`INTEGER`), `reason` (immutable audit trail of every `PointInTimeReader` query)
+- `experiments`: `experiment_id` (PK), `hypothesis_id` (FK -> `hypotheses`), `trial_number`, `git_commit`, `config_hash`, `data_window_hash`, `status`, `n_markets_total`, `n_markets_excluded`, `n_trades`, `net_roi`, `ci_low`, `ci_high`, `brier_model`, `brier_market`, `deflated_sharpe`, `metrics_json`, `created_utc`
+- `decisions`: `id` (PK), `experiment_id`, `market_slug`, `decision_ts_ns`, `model_prob`, `market_price`, `edge`, `decision`, `skip_reason`, `side`, `outcome`, `filled_usd`, `avg_fill_price`, `fee_usd`, `slippage_pp`, `realized_outcome`, `pnl_usd`, `git_commit`, `config_hash`, `model_version`, `features_json` (indexed by `idx_decisions_exp` on `(experiment_id)`)
 
 ---
 

@@ -63,10 +63,10 @@ While running, open the live quality dashboard at `http://127.0.0.1:8787`.
 
 ![Plopp Dashboard](docs/screenshots/dashboard-desktop.png)
 
-The read-only web dashboard defaults to plain Swedish (with an instant `SV / EN` toggle), dark/light theme, `Enkel / Avancerat` view modes, and an interactive `?` glossary:
+The read-only web dashboard defaults to plain Swedish (with an instant `SV / EN` toggle), dark/light theme, `Enkel / Avancerat` view modes, and an interactive `?` glossary. Running `python run_plopp.py` launches the recorder and spawns the dashboard in an **isolated OS subprocess** so dashboard errors cannot interrupt recording:
 
 ```powershell
-# Start recorder + live dashboard (http://127.0.0.1:8787)
+# Start recorder + isolated live dashboard subprocess (http://127.0.0.1:8787)
 python run_plopp.py
 
 # View previously recorded data offline (no recorder needed)
@@ -84,8 +84,11 @@ python run_plopp.py
 # Stream recorded data chronologically (speed=0 unthrottled, speed=1.0 real-time)
 .\.venv\Scripts\python.exe -m plopp.cli replay --speed 0 --limit 50
 
-# Create compressed backup of closed UTC date partitions + SQLite snapshot
-.\.venv\Scripts\python.exe -m plopp.cli backup
+# Create compressed backup of closed UTC date partitions + online WAL SQLite snapshots
+.\.venv\Scripts\python.exe -m plopp.cli backup --keep-last 14
+
+# Run continuous daily scheduled backups (00:05 UTC) retaining the newest 14 archives
+.\.venv\Scripts\python.exe -m plopp.cli backup --daily --keep-last 14
 ```
 
 ---
@@ -99,7 +102,7 @@ Deploy on a Linux VPS (e.g., Frankfurt `eu-central-fra`, London `eu-west-lon`, D
    chronyc tracking
    ```
 2. Set `PLOPP_REGION` in `.env` (e.g., `PLOPP_REGION=eu-west-lon`).
-3. Start the recorder in the background:
+3. Start the isolated `recorder` and `dashboard` containers (built reproducibly from `python:3.12.8-slim` + `requirements-lock.txt`, `TZ=UTC`, `stop_grace_period: 30s`, bounded memory limits):
    ```bash
    docker compose up -d --build
    docker compose logs -f recorder
@@ -108,12 +111,14 @@ Deploy on a Linux VPS (e.g., Frankfurt `eu-central-fra`, London `eu-west-lon`, D
    ```bash
    ssh -N -L 8787:127.0.0.1:8787 user@your-vps
    ```
-   Then open `http://127.0.0.1:8787` locally. If you must expose it behind a reverse proxy, set `PLOPP_TELEMETRY__DASHBOARD_AUTH_TOKEN` in `.env` to require Bearer/Basic authentication on all UI and API routes (leaving `/health` open for uptime monitors).
+   Then open `http://127.0.0.1:8787` locally. If you must expose it behind a reverse proxy, set `PLOPP_TELEMETRY__DASHBOARD_AUTH_TOKEN` in `.env` to require `POST /api/auth` (`HttpOnly; SameSite=Strict` session cookie) or Bearer/Basic headers on all UI and API routes (never via URL query tokens; `/health` and `/api/auth` stay open for login/uptime monitors).
 5. Compare measured `endpoint_rtt_ms` across VPS regions in `data/metadata.sqlite` (`latency_probes` table) or via `plopp quality-report` to see Polymarket CLOB vs Binance REST round-trip latencies from each location.
 
 ---
 
 ## Documentation
-- [Pre-Registration Protocol (prereg-v1.1)](docs/preregistration.md)
+- [Pre-Registration Protocol (prereg-v1.1 / Amendment 2)](docs/preregistration.md)
+- [Phase 2 Research Report (Pilot)](docs/phase2_report.md)
+- [Independent Code Review & Optimization Plan](docs/code_review.md)
 - [Primary-Source Verification Checklist](docs/verification.md)
 - [Data Dictionary & Schemas](docs/data_dictionary.md)
