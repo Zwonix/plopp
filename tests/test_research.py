@@ -322,3 +322,173 @@ def test_registry_refuses_unregistered_and_enforces_budget(tmp_path):
             data_window_hash="abc",
         )
     reg.close()
+
+
+def test_r2_hazard_and_cost_at_horizon():
+    from plopp.research.run_r2 import evaluate_hazard_and_cost_at_horizon
+
+    fe = TimeVersionedFeeEngine([])
+    w_start = 1_700_000_000_000_000_000
+    w_end = w_start + 900 * 1_000_000_000
+    dec_ts = w_end - 300 * 1_000_000_000
+
+    markets = [
+        {
+            "slug": "m-decided",
+            "condition_id": "c1",
+            "start_ts_ns": w_start,
+            "end_ts_ns": w_end,
+            "price_to_beat": 100_000.0,
+            "winning_outcome": "Up",
+            "tick_size": 0.01,
+            "min_order_size": 5.0,
+        },
+        {
+            "slug": "m-open",
+            "condition_id": "c2",
+            "start_ts_ns": w_start,
+            "end_ts_ns": w_end,
+            "price_to_beat": 100_000.0,
+            "winning_outcome": "Down",
+            "tick_size": 0.01,
+            "min_order_size": 5.0,
+        },
+    ]
+    spot_rows = [
+        {"recv_ts_ns": dec_ts - 10_000_000_000, "mid_price": 100_000.0},
+        {"recv_ts_ns": dec_ts - 1_000_000_000, "mid_price": 100_100.0},
+    ]
+    poly_snaps = {
+        "m-decided": {
+            "Up": [
+                {
+                    "recv_ts_ns": dec_ts - 500_000_000,
+                    "best_bid": 0.94,
+                    "best_ask": 0.95,
+                    "mid_price": 0.945,
+                    "spread": 0.01,
+                    "bids": [{"price": 0.94, "size": 500.0}],
+                    "asks": [{"price": 0.95, "size": 500.0}],
+                }
+            ],
+            "Down": [
+                {
+                    "recv_ts_ns": dec_ts - 500_000_000,
+                    "best_bid": 0.05,
+                    "best_ask": 0.06,
+                    "mid_price": 0.055,
+                    "spread": 0.01,
+                    "bids": [{"price": 0.05, "size": 500.0}],
+                    "asks": [{"price": 0.06, "size": 500.0}],
+                }
+            ],
+        },
+        "m-open": {
+            "Up": [
+                {
+                    "recv_ts_ns": dec_ts - 500_000_000,
+                    "best_bid": 0.50,
+                    "best_ask": 0.51,
+                    "mid_price": 0.505,
+                    "spread": 0.01,
+                    "bids": [{"price": 0.50, "size": 500.0}],
+                    "asks": [{"price": 0.51, "size": 500.0}],
+                }
+            ],
+            "Down": [
+                {
+                    "recv_ts_ns": dec_ts - 500_000_000,
+                    "best_bid": 0.49,
+                    "best_ask": 0.50,
+                    "mid_price": 0.495,
+                    "spread": 0.01,
+                    "bids": [{"price": 0.49, "size": 500.0}],
+                    "asks": [{"price": 0.50, "size": 500.0}],
+                }
+            ],
+        },
+    }
+
+    res = evaluate_hazard_and_cost_at_horizon(
+        markets=markets,
+        spot_rows=spot_rows,
+        poly_snaps_by_slug=poly_snaps,
+        fee_engine=fe,
+        horizon_s=300.0,
+    )
+    assert res["n_valid"] == 2
+    assert res["hazard_decided_90_pct"] == 50.0
+    assert res["hazard_decided_95_pct"] == 0.0
+    assert res["median_spread_pp"] == pytest.approx(0.01, abs=1e-6)
+    assert res["total_cost_50usd_pp"] > 0.005
+
+
+def test_r2_signal_triggered_respects_hazard_cap():
+    from plopp.research.run_r2 import run_signal_triggered_replay
+
+    fe = TimeVersionedFeeEngine([])
+    w_start = 1_700_000_000_000_000_000
+    w_end = w_start + 900 * 1_000_000_000
+    t_early = w_end - 750 * 1_000_000_000
+
+    markets = [
+        {
+            "slug": "m-locked",
+            "condition_id": "c1",
+            "start_ts_ns": w_start,
+            "end_ts_ns": w_end,
+            "price_to_beat": 100_000.0,
+            "winning_outcome": "Up",
+            "tick_size": 0.01,
+            "min_order_size": 5.0,
+        }
+    ]
+    spot_rows = [
+        {"recv_ts_ns": t_early - 10_000_000_000, "mid_price": 100_000.0},
+        {"recv_ts_ns": t_early - 1_000_000_000, "mid_price": 100_500.0},
+    ]
+    # Book is already at 0.96 -> exceeds hazard_cap_prob=0.90, must be skipped
+    poly_snaps = {
+        "m-locked": {
+            "Up": [
+                {
+                    "recv_ts_ns": t_early - 500_000_000,
+                    "best_bid": 0.95,
+                    "best_ask": 0.96,
+                    "mid_price": 0.955,
+                    "spread": 0.01,
+                    "bids": [{"price": 0.95, "size": 500.0}],
+                    "asks": [{"price": 0.96, "size": 500.0}],
+                }
+            ],
+            "Down": [
+                {
+                    "recv_ts_ns": t_early - 500_000_000,
+                    "best_bid": 0.04,
+                    "best_ask": 0.05,
+                    "mid_price": 0.045,
+                    "spread": 0.01,
+                    "bids": [{"price": 0.04, "size": 500.0}],
+                    "asks": [{"price": 0.05, "size": 500.0}],
+                }
+            ],
+        }
+    }
+
+    out = run_signal_triggered_replay(
+        markets=markets,
+        spot_rows=spot_rows,
+        poly_snaps_by_slug=poly_snaps,
+        poly_trades_by_slug={},
+        binance_trades=[],
+        fee_engine=fe,
+        risk_config=RiskConfig(),
+        latency_ms=50.0,
+        hazard_cap_prob=0.90,
+        scan_step_s=60.0,
+        start_horizon_s=750.0,
+        stop_horizon_s=600.0,
+    )
+    assert len(out["decisions"]) == 1
+    assert out["decisions"][0]["decision"] == "SKIP"
+    assert out["decisions"][0]["skip_reason"] == "hazard_decided_outcome_filter"
