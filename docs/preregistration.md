@@ -110,6 +110,7 @@ Evaluation is conducted on the **untouched 25% holdout set**:
 | ID | UTC Date | Git Tag / Ref | Change | Reason |
 |---|---|---|---|---|
 | Amendment 1 | 2026-12-16 | `prereg-v1.1` (follows `1f82642`) | Added `EXTEND` inconclusive outcome; designated single primary confirmatory hypothesis (Module F BTC 15m executable taker) and single `GO` CI criterion; added Christmas/New Year holiday & volatility regime reporting; fixed mechanical data-quality exclusion rules; mandated executable-price profitability evaluation; added `docs/verification.md`. | Eliminate post-hoc decision ambiguity, prevent underpowered premature `STOP` calls, prevent mid-price profitability bias, and guard against generalizing holiday-regime anomalies before any analysis begins. |
+| Amendment 2 | 2026-12-16 | `prereg-v1.2` (follows `a550187`) | Defined frozen Phase 2 discovery cutoff (`T_freeze = 2026-12-16T21:00:00Z`, ~22.5h) and NEW untouched forward holdout (`recv_ts_ns > T_freeze`), physically enforced in code. | User approved proceeding with Phase 2 offline research & simulation on the ~22.5h sample while recording continues; forward holdout preserves strict out-of-sample integrity for any future promotion test. |
 
 *(Note: `prereg-v1.1` is an annotated Git tag pointing directly to the frozen commit hash of this amendment; because a SHA-1 commit hash depends on file bytes, run `git rev-parse prereg-v1.1` to verify the exact frozen hash.)*
 
@@ -150,3 +151,15 @@ No exploratory or confirmatory analysis has been executed prior to this amendmen
 6. **Post-Hoc Governance & Verification Requirement**:
    - Manual primary-source verification items are tracked in [docs/verification.md](verification.md) and must be confirmed by the researcher before relying on fee/oracle assumptions.
    - Any further change to hypotheses, exclusion rules, metrics, or thresholds after the first analysis script is executed MUST be appended as a new numbered amendment with a written reason and MUST be explicitly flagged as **`POST-HOC`**.
+
+### Amendment 2 — 2026-12-16 (Forward Holdout Freeze for Phase 2)
+
+Executed prior to any Phase 2 model fitting or experiment runs:
+
+1. **Discovery Cutoff & New Untouched Forward Holdout**:
+   - **Freeze Timestamp (`T_freeze`)**: `2026-12-16T21:00:00Z` (`1797454800000000000` ns UTC).
+   - **Discovery Data**: All data recorded with `recv_ts_ns <= T_freeze` (~22.5 hours, 60 BTC 15m markets / 59 resolved). Because no Phase 1 feasibility report was produced on a 28-day window, this entire pre-freeze sample is treated strictly as **discovery data**.
+   - **New Untouched Forward Holdout**: All data recorded strictly **after** `T_freeze` (`recv_ts_ns > T_freeze`). Background recording continues untouched; the point-in-time reader (`PointInTimeReader`) physically refuses to return any row after `T_freeze` unless an explicit, one-time, audit-logged `holdout_unlock` flag is invoked for final promotion evaluation.
+2. **Sample-Size & Promotion Honesty**:
+   - A 22.5-hour discovery sample ($N \le 59$ resolved windows) is severely underpowered relative to Module J ($N_{\text{req}} \approx 400+$ independent markets for a 2 pp edge) and overlaps a single calendar day.
+   - Consequently, results on this discovery window validate the Phase 2 simulation/research pipeline and test whether obvious structural costs dominate, **but cannot satisfy the `GO` promotion gate alone** without sufficient forward holdout data and completion of [docs/verification.md](verification.md).
