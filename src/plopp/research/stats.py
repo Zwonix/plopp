@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from typing import Any
 
@@ -10,6 +11,143 @@ import numpy as np
 
 def norm_cdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def norm_ppf(p: float) -> float:
+    """Inverse standard normal CDF accurate to <1e-14 (Acklam rational approx + Halley refinement)."""
+    if p <= 0.0:
+        return float("-inf")
+    if p >= 1.0:
+        return float("inf")
+    if p == 0.5:
+        return 0.0
+
+    # Peter J. Acklam's rational approximation
+    a = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+
+    p_low = 0.02425
+    p_high = 1.0 - p_low
+    if p < p_low:
+        q = math.sqrt(-2.0 * math.log(p))
+        x = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+    elif p <= p_high:
+        q = p - 0.5
+        r = q * q
+        x = (
+            (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5])
+            * q
+            / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+        )
+    else:
+        q = math.sqrt(-2.0 * math.log(1.0 - p))
+        x = -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+
+    # One Halley step gives machine-precision accuracy across (0, 1)
+    inv_sqrt_2pi = 1.0 / math.sqrt(2.0 * math.pi)
+    for _ in range(2):
+        err = norm_cdf(x) - p
+        pdf = inv_sqrt_2pi * math.exp(-0.5 * x * x)
+        if pdf <= 0.0:
+            break
+        u = err / pdf
+        x -= u / (1.0 + 0.5 * x * u)
+    return x
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Modified Lentz continued fraction for incomplete beta function I_x(a, b)."""
+    max_iter = 200
+    eps = 3.0e-14
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _reg_inc_beta(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b) for x in [0, 1]."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def student_t_two_sided_p(t_abs: float, df: int) -> float:
+    """Exact two-sided Student-t p-value P(|T_df| >= t_abs)."""
+    if df <= 0 or t_abs <= 0.0:
+        return 1.0
+    if df > 10_000:
+        return 2.0 * (1.0 - norm_cdf(t_abs))
+    x = df / (df + t_abs * t_abs)
+    return min(1.0, max(0.0, _reg_inc_beta(0.5 * df, 0.5, x)))
 
 
 def brier_score(probs: np.ndarray, y: np.ndarray) -> float:
@@ -25,19 +163,58 @@ def log_loss(probs: np.ndarray, y: np.ndarray, eps: float = 1e-6) -> float:
     return float(-np.mean(y * np.log(p) + (1.0 - y) * np.log(1.0 - p)))
 
 
-def diebold_mariano_clustered(loss_model: np.ndarray, loss_market: np.ndarray) -> dict[str, float]:
-    """Diebold-Mariano test on per-market loss differentials d_i = L_model - L_market (<0 favors model)."""
-    d = loss_model - loss_market
+def diebold_mariano_clustered(
+    loss_model: np.ndarray,
+    loss_market: np.ndarray,
+    *,
+    cluster_ids: list[Any] | np.ndarray | None = None,
+    max_lag: int | None = None,
+) -> dict[str, float]:
+    """Cluster-robust / HAC Diebold-Mariano test on d_i = L_model - L_market (<0 favors model).
+
+    When `cluster_ids` is supplied, uses Liang-Zeger / Cameron-Miller cluster-robust SE with t_{G-1}.
+    Otherwise, uses Newey-West Bartlett HAC long-run variance with Harvey-Leybourne-Newbold
+    finite-sample adjustment and t_{n-1}.
+    """
+    d = np.asarray(loss_model, dtype=float) - np.asarray(loss_market, dtype=float)
     n = len(d)
     if n < 3:
         return {"dm_stat": 0.0, "p_value": 1.0, "mean_diff": float(np.mean(d)) if n else 0.0}
     mean_d = float(np.mean(d))
-    std_d = float(np.std(d, ddof=1))
-    if std_d < 1e-12:
-        return {"dm_stat": 0.0, "p_value": 1.0, "mean_diff": mean_d}
-    z = mean_d / (std_d / math.sqrt(n))
-    p_val = 2.0 * (1.0 - norm_cdf(abs(z)))
-    return {"dm_stat": round(z, 4), "p_value": round(p_val, 4), "mean_diff": round(mean_d, 6)}
+    centered = d - mean_d
+
+    if cluster_ids is not None and len(cluster_ids) == n:
+        cluster_sums: dict[Any, float] = {}
+        for cid, val in zip(cluster_ids, centered):
+            cluster_sums[cid] = cluster_sums.get(cid, 0.0) + float(val)
+        g = len(cluster_sums)
+        if g < 2:
+            return {"dm_stat": 0.0, "p_value": 1.0, "mean_diff": round(mean_d, 6)}
+        sum_sq = sum(s * s for s in cluster_sums.values())
+        var_mean = (g / (g - 1.0)) * (sum_sq / (n * n))
+        df = g - 1
+    else:
+        lag = max(0, min(n - 2, int(round(n ** (1.0 / 3.0))) if max_lag is None else int(max_lag)))
+        gamma0 = float(np.dot(centered, centered)) / n
+        lrv = gamma0
+        for k in range(1, lag + 1):
+            w = 1.0 - k / (lag + 1.0)
+            cov_k = float(np.dot(centered[k:], centered[:-k])) / n
+            lrv += 2.0 * w * cov_k
+        var_mean = max(0.0, lrv / n)
+        # Harvey-Leybourne-Newbold (1997) finite-sample variance adjustment
+        h = lag + 1
+        hln_adj = (n + 1.0 - 2.0 * h + (h * (h - 1.0)) / n) / n
+        if hln_adj > 0.0:
+            var_mean = var_mean / hln_adj
+        df = n - 1
+
+    se = math.sqrt(max(0.0, var_mean))
+    if se < 1e-12:
+        return {"dm_stat": 0.0, "p_value": 1.0, "mean_diff": round(mean_d, 6)}
+    t_stat = mean_d / se
+    p_val = student_t_two_sided_p(abs(t_stat), df)
+    return {"dm_stat": round(t_stat, 4), "p_value": round(p_val, 4), "mean_diff": round(mean_d, 6)}
 
 
 def block_bootstrap_ci(
@@ -47,12 +224,13 @@ def block_bootstrap_ci(
     block_size: int = 2,
     seed: int = 42,
 ) -> tuple[float, float]:
-    """Circular block-bootstrap 95% CI for mean of values (handles serial correlation)."""
-    n = len(values)
+    """Circular block-bootstrap 95% CI for unweighted mean of values."""
+    arr = np.asarray(values, dtype=float)
+    n = len(arr)
     if n == 0:
         return (0.0, 0.0)
     if n == 1:
-        v = float(values[0])
+        v = float(arr[0])
         return (v, v)
     rng = np.random.default_rng(seed)
     bs = max(1, min(block_size, n))
@@ -61,50 +239,166 @@ def block_bootstrap_ci(
     for b in range(n_boot):
         starts = rng.integers(0, n, size=n_blocks)
         idx = np.concatenate([(s + np.arange(bs)) % n for s in starts])[:n]
-        means[b] = float(np.mean(values[idx]))
+        means[b] = float(np.mean(arr[idx]))
     lo, hi = np.percentile(means, [2.5, 97.5])
     return (float(lo), float(hi))
 
 
+def weighted_block_bootstrap_roi_ci(
+    pnls: np.ndarray,
+    stakes: np.ndarray,
+    *,
+    n_boot: int = 2000,
+    block_size: int = 2,
+    seed: int = 42,
+) -> tuple[float, float]:
+    """Circular block-bootstrap 95% CI for dollar-weighted net ROI = sum(pnl) / sum(stake)."""
+    p = np.asarray(pnls, dtype=float)
+    s = np.asarray(stakes, dtype=float)
+    n = len(p)
+    if n == 0 or float(np.sum(s)) <= 0.0:
+        return (0.0, 0.0)
+    if n == 1:
+        roi = float(p[0] / s[0])
+        return (roi, roi)
+    rng = np.random.default_rng(seed)
+    bs = max(1, min(block_size, n))
+    n_blocks = int(math.ceil(n / bs))
+    rois = np.empty(n_boot, dtype=float)
+    for b in range(n_boot):
+        starts = rng.integers(0, n, size=n_blocks)
+        idx = np.concatenate([(st + np.arange(bs)) % n for st in starts])[:n]
+        tot_s = float(np.sum(s[idx]))
+        rois[b] = float(np.sum(p[idx]) / tot_s) if tot_s > 0.0 else 0.0
+    lo, hi = np.percentile(rois, [2.5, 97.5])
+    return (float(lo), float(hi))
+
+
 def calibration_slope_intercept(probs: np.ndarray, y: np.ndarray) -> tuple[float, float]:
-    """Simple linear calibration fit y ~ a + b * p."""
+    """Simple linear calibration fit y ~ a + b * p (retained for backwards compatibility)."""
     if len(probs) < 3 or float(np.std(probs)) < 1e-9:
         return (float("nan"), float("nan"))
     slope, intercept = np.polyfit(probs, y, 1)
     return (round(float(slope), 4), round(float(intercept), 4))
 
 
+def logistic_calibration_slope_intercept(
+    probs: np.ndarray, y: np.ndarray, *, eps: float = 1e-6, max_iter: int = 30
+) -> tuple[float, float]:
+    """Logistic calibration fit logit(Y) ~ a + b * logit(p) via Newton-Raphson IRLS.
+
+    Returns (slope, intercept); well-calibrated binary forecasts yield (1.0, 0.0).
+    """
+    p_arr = np.clip(np.asarray(probs, dtype=float), eps, 1.0 - eps)
+    y_arr = np.asarray(y, dtype=float)
+    if len(p_arr) < 3 or float(np.std(p_arr)) < 1e-9 or len(np.unique(y_arr)) < 2:
+        return (float("nan"), float("nan"))
+    x = np.log(p_arr / (1.0 - p_arr))
+    X = np.column_stack([np.ones_like(x), x])
+    beta = np.array([0.0, 1.0], dtype=float)
+    for _ in range(max_iter):
+        eta = np.clip(X @ beta, -20.0, 20.0)
+        mu = 1.0 / (1.0 + np.exp(-eta))
+        w = np.maximum(mu * (1.0 - mu), 1e-9)
+        grad = X.T @ (y_arr - mu)
+        hess = (X.T * w) @ X + np.eye(2) * 1e-6
+        step = np.linalg.solve(hess, grad)
+        beta = beta + step
+        if float(np.max(np.abs(step))) < 1e-8:
+            break
+    return (round(float(beta[1]), 4), round(float(beta[0]), 4))
+
+
 def deflated_sharpe_ratio(returns: np.ndarray, n_trials: int) -> float:
     """Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio probability in [0, 1]."""
-    n = len(returns)
+    arr = np.asarray(returns, dtype=float)
+    n = len(arr)
     if n < 3:
         return 0.0
-    std = float(np.std(returns, ddof=1))
+    std = float(np.std(arr, ddof=1))
     if std < 1e-12:
         return 0.0
-    sr = float(np.mean(returns)) / std
-    # Expected max SR under null across n_trials
-    m = max(1, n_trials)
+    sr = float(np.mean(arr)) / std
+    m = max(1, int(n_trials))
     if m == 1:
         sr0 = 0.0
     else:
-        euler_gamma = 0.5772156649
-        z1 = math.sqrt(2.0 * math.log(m))
-        sr0 = (1.0 - euler_gamma) * z1 + euler_gamma * math.sqrt(2.0 * math.log(m * math.e))
-        sr0 = sr0 / math.sqrt(n)
-    skew = float(np.mean(((returns - np.mean(returns)) / std) ** 3))
-    kurt = float(np.mean(((returns - np.mean(returns)) / std) ** 4))
+        euler_gamma = 0.5772156649015329
+        z1 = norm_ppf(1.0 - 1.0 / m)
+        z2 = norm_ppf(1.0 - 1.0 / (m * math.e))
+        sr0 = ((1.0 - euler_gamma) * z1 + euler_gamma * z2) / math.sqrt(n)
+    centered = arr - float(np.mean(arr))
+    skew = float(np.mean((centered / std) ** 3))
+    kurt = float(np.mean((centered / std) ** 4))
     denom_sq = max(1e-9, 1.0 - skew * sr + ((kurt - 1.0) / 4.0) * (sr ** 2))
     z = (sr - sr0) * math.sqrt(max(1, n - 1)) / math.sqrt(denom_sq)
     return round(norm_cdf(z), 4)
 
 
+def compute_pbo_cscv(returns_matrix: np.ndarray, *, n_splits: int = 8) -> dict[str, Any]:
+    """Bailey et al. (2017) Probability of Backtest Overfitting via CSCV across time blocks.
+
+    `returns_matrix` has shape (T, N) where rows are contiguous time observations and columns are
+    candidate strategies/configurations. Requires N >= 2 and T >= n_splits (even integer).
+    """
+    mat = np.asarray(returns_matrix, dtype=float)
+    if mat.ndim != 2 or mat.shape[1] < 2 or n_splits < 4 or n_splits % 2 != 0 or mat.shape[0] < n_splits:
+        return {"pbo": None, "n_combos": 0, "median_logit": None}
+
+    blocks = np.array_split(mat, n_splits, axis=0)
+    half = n_splits // 2
+    logits: list[float] = []
+    n_overfit = 0
+    all_idx = set(range(n_splits))
+
+    for is_idx in itertools.combinations(range(n_splits), half):
+        oos_idx = sorted(all_idx.difference(is_idx))
+        is_mat = np.vstack([blocks[i] for i in is_idx])
+        oos_mat = np.vstack([blocks[i] for i in oos_idx])
+
+        is_std = np.std(is_mat, axis=0, ddof=1)
+        is_sr = np.where(is_std > 1e-12, np.mean(is_mat, axis=0) / is_std, 0.0)
+        best_col = int(np.argmax(is_sr))
+
+        oos_std = np.std(oos_mat, axis=0, ddof=1)
+        oos_sr = np.where(oos_std > 1e-12, np.mean(oos_mat, axis=0) / oos_std, 0.0)
+        # Fractional OOS rank in (0, 1)
+        rank = 1 + int(np.sum(oos_sr < oos_sr[best_col]))
+        n_strats = mat.shape[1]
+        w_c = min(0.999999, max(0.000001, rank / (n_strats + 1.0)))
+        lam = math.log(w_c / (1.0 - w_c))
+        logits.append(lam)
+        if lam <= 0.0:
+            n_overfit += 1
+
+    n_combos = len(logits)
+    return {
+        "pbo": round(n_overfit / n_combos, 4) if n_combos else None,
+        "n_combos": n_combos,
+        "median_logit": round(float(np.median(logits)), 4) if logits else None,
+    }
+
+
 def required_sample_size_binary(edge_pp: float = 0.02, p_base: float = 0.50) -> int:
-    """Two-sided alpha=0.05, 80% power sample size for detecting edge_pp on binary bets."""
+    """Two-sided alpha=0.05, 80% power sample size for detecting probability edge_pp."""
     if abs(edge_pp) < 1e-6:
         return 999999
     var = p_base * (1.0 - p_base)
     return int(math.ceil(((1.96 + 0.84) ** 2) * var / (edge_pp ** 2)))
+
+
+def required_sample_size_roi(
+    edge_roi: float = 0.02,
+    roi_sd: float = 1.0,
+    alpha: float = 0.05,
+    power: float = 0.80,
+) -> int:
+    """Required independent bets for detecting net ROI edge_roi given per-bet ROI SD."""
+    if abs(edge_roi) < 1e-6:
+        return 999999
+    z_a = norm_ppf(1.0 - alpha / 2.0)
+    z_b = norm_ppf(power)
+    return int(math.ceil(((z_a + z_b) ** 2) * (roi_sd ** 2) / (edge_roi ** 2)))
 
 
 def summarize_simulation(
@@ -117,24 +411,31 @@ def summarize_simulation(
     n_markets_excluded: int,
     global_trials: int,
     bankroll_usd: float = 1000.0,
+    cluster_ids: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Compute comprehensive Phase 2 validation statistics and PnL decomposition."""
     trades = [d for d in decisions if d["decision"] == "TRADE"]
     n_trades = len(trades)
 
-    rois = np.array(
-        [d["pnl_usd"] / d["filled_usd"] for d in trades if d["filled_usd"] > 0],
-        dtype=float,
-    )
-    pnls = np.array([d["pnl_usd"] for d in trades], dtype=float)
+    valid_trades = [d for d in trades if float(d.get("filled_usd", 0.0)) > 0.0]
+    stakes = np.array([float(d["filled_usd"]) for d in valid_trades], dtype=float)
+    pnls_valid = np.array([float(d["pnl_usd"]) for d in valid_trades], dtype=float)
+    rois = np.array([p / s for p, s in zip(pnls_valid, stakes)], dtype=float)
+
+    pnls = np.array([float(d["pnl_usd"]) for d in trades], dtype=float)
     fees = float(sum(d["fee_usd"] for d in trades))
     turnover = float(sum(d["filled_usd"] for d in trades))
-    slip_cost = float(sum((d["slippage_pp"] or 0.0) * (d["filled_usd"] / max(0.01, d["avg_fill_price"] or 0.5)) for d in trades))
+    slip_cost = float(
+        sum(
+            (d["slippage_pp"] or 0.0) * (d["filled_usd"] / max(0.01, d["avg_fill_price"] or 0.5))
+            for d in trades
+        )
+    )
     lat_cost = float(sum(d.get("latency_cost_usd", 0.0) for d in trades))
     total_pnl = float(np.sum(pnls)) if n_trades else 0.0
 
     net_roi = float(total_pnl / turnover) if turnover > 0 else 0.0
-    ci_low, ci_high = block_bootstrap_ci(rois, n_boot=2000, block_size=2)
+    ci_low, ci_high = weighted_block_bootstrap_roi_ci(pnls_valid, stakes, n_boot=2000, block_size=2)
 
     # Max drawdown & duration (in windows)
     eq = bankroll_usd
@@ -156,12 +457,19 @@ def summarize_simulation(
     gross_losses = float(-np.sum(pnls[pnls < 0])) if n_trades else 0.0
     profit_factor = round(gross_wins / gross_losses, 3) if gross_losses > 0 else (99.0 if gross_wins > 0 else 0.0)
 
-    # 3-block time stability
+    # 3-block time stability (dollar-weighted per block)
     block_signs: list[float] = []
-    if n_trades >= 3:
-        chunks = np.array_split(rois, 3)
-        block_signs = [round(float(np.mean(c)), 4) for c in chunks if len(c) > 0]
-    stable_sign = bool(len(block_signs) == 3 and (all(x > 0 for x in block_signs) or all(x < 0 for x in block_signs)))
+    if len(valid_trades) >= 3:
+        p_chunks = np.array_split(pnls_valid, 3)
+        s_chunks = np.array_split(stakes, 3)
+        block_signs = [
+            round(float(np.sum(pc) / np.sum(sc)), 4)
+            for pc, sc in zip(p_chunks, s_chunks)
+            if len(sc) > 0 and float(np.sum(sc)) > 0.0
+        ]
+    stable_sign = bool(
+        len(block_signs) == 3 and (all(x > 0 for x in block_signs) or all(x < 0 for x in block_signs))
+    )
 
     # Forecast skill metrics
     p_mod = np.array(forecast_probs, dtype=float)
@@ -171,11 +479,18 @@ def summarize_simulation(
     b_mkt = brier_score(p_mkt, y_arr)
     ll_m = log_loss(p_mod, y_arr)
     ll_mkt = log_loss(p_mkt, y_arr)
-    dm_brier = diebold_mariano_clustered((p_mod - y_arr) ** 2, (p_mkt - y_arr) ** 2) if len(y_arr) else {"dm_stat": 0.0, "p_value": 1.0, "mean_diff": 0.0}
+    dm_brier = (
+        diebold_mariano_clustered((p_mod - y_arr) ** 2, (p_mkt - y_arr) ** 2, cluster_ids=cluster_ids)
+        if len(y_arr)
+        else {"dm_stat": 0.0, "p_value": 1.0, "mean_diff": 0.0}
+    )
     cal_slope, cal_int = calibration_slope_intercept(p_mod, y_arr)
+    cal_logit_slope, cal_logit_int = logistic_calibration_slope_intercept(p_mod, y_arr)
 
     dsr = deflated_sharpe_ratio(rois, max(1, global_trials))
     n_req_2pp = required_sample_size_binary(0.02)
+    observed_roi_sd = float(np.std(rois, ddof=1)) if len(rois) >= 10 else 1.0
+    n_req_roi_2pp = required_sample_size_roi(0.02, roi_sd=max(0.1, observed_roi_sd))
     n_eff = n_trades  # 1 trade per non-overlapping 15m BTC window
     is_underpowered = bool(n_eff < n_req_2pp)
     power_label = "UNDERPOWERED (PILOT - insufficient sample)" if is_underpowered else "POWERED"
@@ -188,6 +503,7 @@ def summarize_simulation(
         "n_trades": n_trades,
         "n_eff": n_eff,
         "n_req_2pp": n_req_2pp,
+        "n_req_roi_2pp": n_req_roi_2pp,
         "n_more_needed": n_more_needed,
         "is_underpowered": is_underpowered,
         "power_label": power_label,
@@ -211,6 +527,8 @@ def summarize_simulation(
         "dm_brier": dm_brier,
         "cal_slope": cal_slope if not math.isnan(cal_slope) else None,
         "cal_intercept": cal_int if not math.isnan(cal_int) else None,
+        "cal_logit_slope": cal_logit_slope if not math.isnan(cal_logit_slope) else None,
+        "cal_logit_intercept": cal_logit_int if not math.isnan(cal_logit_int) else None,
         "deflated_sharpe": dsr,
         "global_trials": global_trials,
         "block_rois": block_signs,

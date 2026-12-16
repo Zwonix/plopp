@@ -609,3 +609,77 @@ def test_underpowered_gate_in_runner_and_dashboard(tmp_path):
     assert dash["is_underpowered"] is True
     assert "PILOT - insufficient sample" in dash["power_label"]
     assert dash["n_req_2pp"] == 4900
+
+
+def test_c3_stats_weighted_ci_clustered_dm_dsr_pbo_and_logit_cal():
+    """Verify dollar-weighted ROI CI containment, clustered DM invariance, exact DSR, PBO & logit cal."""
+    import math
+    import numpy as np
+    from plopp.research.stats import (
+        compute_pbo_cscv,
+        deflated_sharpe_ratio,
+        diebold_mariano_clustered,
+        logistic_calibration_slope_intercept,
+        norm_ppf,
+        required_sample_size_roi,
+        student_t_two_sided_p,
+        summarize_simulation,
+    )
+
+    # 1. Dollar-weighted net_roi must stay inside weighted block-bootstrap CI even with skewed sizes
+    decs = [
+        {"decision": "TRADE", "filled_usd": 100.0, "pnl_usd": -90.0, "fee_usd": 0.0, "slippage_pp": 0.0, "avg_fill_price": 0.5, "latency_cost_usd": 0.0},
+    ] + [
+        {"decision": "TRADE", "filled_usd": 1.0, "pnl_usd": 0.125, "fee_usd": 0.0, "slippage_pp": 0.0, "avg_fill_price": 0.5, "latency_cost_usd": 0.0}
+        for _ in range(5)
+    ]
+    sm = summarize_simulation(
+        decisions=decs,
+        forecast_probs=[0.5, 0.5],
+        market_probs=[0.5, 0.5],
+        outcomes_y=[1, 0],
+        n_markets_total=6,
+        n_markets_excluded=0,
+        global_trials=1,
+    )
+    assert sm["ci_low"] <= sm["net_roi"] <= sm["ci_high"]
+    assert sm["n_req_roi_2pp"] == required_sample_size_roi(0.02, 1.0)
+    assert sm["n_req_roi_2pp"] > 19000
+
+    # 2. Cluster-robust DM stat must stay invariant when identical observations share cluster_ids
+    d = np.array([0.05, 0.03, 0.04, 0.02, 0.06, 0.03])
+    cids = ["w1", "w2", "w3", "w4", "w5", "w6"]
+    dm1 = diebold_mariano_clustered(d, np.zeros_like(d), cluster_ids=cids)
+    dm_rep = diebold_mariano_clustered(np.repeat(d, 4), np.zeros(len(d) * 4), cluster_ids=np.repeat(cids, 4))
+    assert dm1["dm_stat"] == pytest.approx(dm_rep["dm_stat"], abs=1e-4)
+    assert dm1["p_value"] == pytest.approx(dm_rep["p_value"], abs=1e-4)
+
+    # 3. Acklam+Halley norm_ppf & student_t_two_sided_p symmetry/identities
+    assert norm_ppf(0.975) == pytest.approx(1.9599639845, abs=1e-7)
+    assert norm_ppf(0.0025) == pytest.approx(-2.807033768, abs=1e-6)
+    assert student_t_two_sided_p(12.706204736, df=1) == pytest.approx(0.05, abs=1e-6)
+
+    # 4. Deflated Sharpe uses norm_ppf(1 - 1/m) rather than sqrt(2*ln(m)): test boundary near sr0
+    rng = np.random.default_rng(7)
+    r = rng.normal(0.05, 1.0, size=50)
+    dsr_18 = deflated_sharpe_ratio(r, 18)
+    assert 0.0 <= dsr_18 <= 1.0
+    # At n=50, M=18 exact E[max SR] is ~0.2622 vs buggy sqrt(2*ln(M)) ~0.3715:
+    # construct returns with sample SR = 0.30 (between 0.2622 and 0.3715) -> DSR must exceed 0.50!
+    base = np.array([1.0, -1.0] * 25, dtype=float)
+    target_r = base + 0.30 * float(np.std(base, ddof=1))
+    assert deflated_sharpe_ratio(target_r, 18) > 0.50
+
+    # 5. CSCV Probability of Backtest Overfitting detects pure noise strategies
+    noise_mat = np.random.default_rng(99).normal(0.0, 1.0, size=(80, 6))
+    pbo_res = compute_pbo_cscv(noise_mat, n_splits=8)
+    assert pbo_res["n_combos"] == math.comb(8, 4)
+    assert 0.0 <= pbo_res["pbo"] <= 1.0
+
+    # 6. Logistic calibration fit recovers (~1.0 slope, ~0.0 intercept) on calibrated probs
+    probs_exact = np.tile(np.array([0.2] * 5 + [0.8] * 5), 10)
+    y_exact = np.tile(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0]), 10)
+    s_log, i_log = logistic_calibration_slope_intercept(probs_exact, y_exact)
+    assert s_log == pytest.approx(1.0, abs=1e-2)
+    assert i_log == pytest.approx(0.0, abs=1e-2)
+
