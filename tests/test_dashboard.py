@@ -276,6 +276,19 @@ async def test_dashboard_optional_auth_and_demo_mode(tmp_data_dir):
         # Protected endpoints require token
         assert (await client.get("/")).status == 401
         assert (await client.get("/api/status")).status == 401
+        # Query-string ?token= must be rejected to prevent URL/log leaks
+        assert (await client.get("/api/status?token=secret-token-123")).status == 401
+
+        # Security headers must be present on HTML & JSON responses
+        r_health = await client.get("/health")
+        assert r_health.headers.get("X-Content-Type-Options") == "nosniff"
+        assert r_health.headers.get("X-Frame-Options") == "DENY"
+        assert "default-src 'self'" in r_health.headers.get("Content-Security-Policy", "")
+
+        # Cookie session auth via POST /api/auth succeeds
+        r_login = await client.post("/api/auth", json={"token": "secret-token-123"})
+        assert r_login.status == 200
+        assert (await client.get("/api/status")).status == 200
 
         # Bearer token succeeds
         r_ok = await client.get("/api/status", headers={"Authorization": "Bearer secret-token-123"})

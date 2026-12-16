@@ -103,10 +103,14 @@ class LiveStateHub:
             slug = meta.market_slug
             if slug not in by_slug:
                 km = known.get(slug, {})
+                tf = str(km.get("timeframe") or "")
+                tf_secs = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}.get(tf, 900)
                 by_slug[slug] = {
                     "slug": slug,
                     "condition_id": meta.condition_id,
                     "question": km.get("question", slug),
+                    "timeframe": tf or "15m",
+                    "interval_s": tf_secs,
                     "price_to_beat": km.get("price_to_beat"),
                     "event_start_time": km.get("event_start_time"),
                     "end_date": km.get("end_date"),

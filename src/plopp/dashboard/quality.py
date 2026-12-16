@@ -744,11 +744,15 @@ def print_quality_report(config: AppConfig) -> None:
         console.print(gap_tbl)
 
 
+def _session_cookie_digest(token: str) -> str:
+    return hmac.new(token.encode("utf-8"), b"plopp-dash-session-v1", "sha256").hexdigest()
+
+
 def _check_auth_token(request: web.Request, expected_token: str) -> bool:
     if not expected_token:
         return True
-    q_tok = request.query.get("token", "")
-    if q_tok and hmac.compare_digest(q_tok, expected_token):
+    sess_cookie = request.cookies.get("plopp_session", "")
+    if sess_cookie and hmac.compare_digest(sess_cookie, _session_cookie_digest(expected_token)):
         return True
     auth = request.headers.get("Authorization", "")
     if auth.startswith("Bearer "):
@@ -772,8 +776,21 @@ def create_dashboard_app(
     """Create the read-only aiohttp dashboard web application with REST + SSE endpoints."""
 
     @web.middleware
+    async def security_headers_middleware(request: web.Request, handler):
+        resp = await handler(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; connect-src 'self'",
+        )
+        return resp
+
+    @web.middleware
     async def auth_middleware(request: web.Request, handler):
-        if request.path == "/health":
+        if request.path in ("/health", "/api/auth"):
             return await handler(request)
         token = config.telemetry.dashboard_auth_token
         if token and not _check_auth_token(request, token):
@@ -784,7 +801,7 @@ def create_dashboard_app(
             )
         return await handler(request)
 
-    app = web.Application(middlewares=[auth_middleware])
+    app = web.Application(middlewares=[security_headers_middleware, auth_middleware])
     shutdown_event = asyncio.Event()
     active_streams: set[web.StreamResponse] = set()
 
@@ -806,6 +823,27 @@ def create_dashboard_app(
     async def handle_health(_: web.Request) -> web.Response:
         res = await asyncio.to_thread(collect_fast_health, config, live_state, demo_generator)
         return web.json_response(res, status=int(res["code"]))
+
+    async def handle_api_auth(request: web.Request) -> web.Response:
+        expected = config.telemetry.dashboard_auth_token
+        if not expected:
+            return web.json_response({"authenticated": True})
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        tok = str(body.get("token") or "")
+        if not tok or not hmac.compare_digest(tok, expected):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        resp = web.json_response({"authenticated": True})
+        resp.set_cookie(
+            "plopp_session",
+            _session_cookie_digest(expected),
+            httponly=True,
+            samesite="Strict",
+            path="/",
+        )
+        return resp
 
     async def handle_api_status(_: web.Request) -> web.Response:
         payload = await asyncio.to_thread(_current_snapshot_sync)
@@ -895,6 +933,7 @@ def create_dashboard_app(
         )
 
     app.router.add_get("/health", handle_health)
+    app.router.add_post("/api/auth", handle_api_auth)
     app.router.add_get("/api/status", handle_api_status)
     app.router.add_get("/api/incidents", handle_api_incidents)
     app.router.add_get("/api/stream", handle_api_stream)

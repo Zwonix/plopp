@@ -700,10 +700,11 @@
       return;
     }
     const rem = Math.max(0, mkt.end_ts - Date.now() / 1000);
+    const dur = Math.max(1, Number(mkt.interval_s || 900));
     const mm = String(Math.floor(rem / 60)).padStart(2, "0");
     const ss = String(Math.floor(rem % 60)).padStart(2, "0");
     cdText.textContent = `${mm}:${ss}`;
-    cdRing.style.strokeDashoffset = (251.33 * (1 - Math.min(1, rem / 900))).toFixed(2);
+    cdRing.style.strokeDashoffset = (251.33 * (1 - Math.min(1, rem / dur))).toFixed(2);
   }
 
   function connectStream() {
@@ -780,10 +781,12 @@
   document.getElementById("btn-export").addEventListener("click", () => {
     const snapHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Plopp Snapshot</title></head><body><pre>${esc(JSON.stringify(state.data, null, 2))}</pre></body></html>`;
     const blob = new Blob([snapHtml], { type: "text/html;charset=utf-8" });
+    const objUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = objUrl;
     a.download = `plopp-snapshot-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.html`;
     a.click();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
   });
 
   // Term tooltips
