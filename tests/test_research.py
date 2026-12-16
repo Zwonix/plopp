@@ -1,0 +1,324 @@
+"""Unit tests for Phase 2 research architecture: lookahead, holdout guard, fills, fees, risk, registry."""
+
+import random
+
+import pytest
+from pydantic import ValidationError
+
+from plopp.research.fees import FeeSchedule, TimeVersionedFeeEngine
+from plopp.research.pit_reader import (
+    HoldoutAccessError,
+    HoldoutConsumedError,
+    PointInTimeReader,
+    extract_pit_features_asof,
+)
+from plopp.research.registry import (
+    ComputeBudgetExceededError,
+    ExperimentRegistry,
+    UnregisteredHypothesisError,
+)
+from plopp.research.risk import PortfolioState, RiskConfig, RiskManager, binary_kelly_fraction
+from plopp.research.runner import Always50Strategy, ExperimentRunner
+from plopp.research.simulator import (
+    SimulationConfig,
+    settle_binary_position,
+    simulate_maker_fill,
+    walk_book_taker,
+)
+from plopp.research.strategy import DecisionContext, OrderBookView, OrderIntent
+
+
+def test_no_lookahead_when_future_data_shuffled():
+    """Shuffling and mutating all rows with recv_ts_ns > t must not change features at t."""
+    t_dec = 1_000_000_000_000
+    past_spots = [
+        {"recv_ts_ns": t_dec - 10_000_000_000, "mid_price": 90000.0},
+        {"recv_ts_ns": t_dec - 5_000_000_000, "mid_price": 90050.0},
+        {"recv_ts_ns": t_dec - 1_000_000_000, "mid_price": 90100.0},
+    ]
+    future_spots = [
+        {"recv_ts_ns": t_dec + 1_000_000_000, "mid_price": 95000.0},
+        {"recv_ts_ns": t_dec + 5_000_000_000, "mid_price": 80000.0},
+        {"recv_ts_ns": t_dec + 9_000_000_000, "mid_price": 99999.0},
+    ]
+    past_books = [
+        {"recv_ts_ns": t_dec - 500_000_000, "bids": [{"price": 0.55, "size": 100.0}], "asks": [{"price": 0.56, "size": 50.0}]}
+    ]
+    future_books = [
+        {"recv_ts_ns": t_dec + 500_000_000, "bids": [{"price": 0.90, "size": 9999.0}], "asks": [{"price": 0.91, "size": 1.0}]}
+    ]
+    past_bt = [{"recv_ts_ns": t_dec - 2_000_000_000, "quantity": 1.5, "is_buyer_maker": False}]
+    future_bt = [{"recv_ts_ns": t_dec + 2_000_000_000, "quantity": 500.0, "is_buyer_maker": True}]
+
+    f1 = extract_pit_features_asof(
+        decision_ts_ns=t_dec,
+        spot_rows=past_spots + future_spots,
+        poly_up_books=past_books + future_books,
+        poly_trades=[],
+        binance_trades=past_bt + future_bt,
+    )
+
+    shuffled_future = list(future_spots)
+    random.Random(7).shuffle(shuffled_future)
+    for row in shuffled_future:
+        row["mid_price"] *= 2.0
+
+    f2 = extract_pit_features_asof(
+        decision_ts_ns=t_dec,
+        spot_rows=past_spots + shuffled_future,
+        poly_up_books=past_books + list(reversed(future_books)),
+        poly_trades=[],
+        binance_trades=past_bt + [{"recv_ts_ns": t_dec + 1, "quantity": 9999.0, "is_buyer_maker": True}],
+    )
+    assert f1 == f2
+    assert f1["spot_price"] == 90100.0
+
+
+def test_holdout_guard_refuses_and_consumes_once(tmp_path):
+    reg = ExperimentRegistry(tmp_path / "exp.sqlite")
+    freeze = 1_000_000
+    reader = PointInTimeReader(
+        raw_dir=tmp_path / "raw",
+        metadata_db_path=tmp_path / "missing.sqlite",
+        cache_dir=tmp_path / "cache",
+        registry=reg,
+        freeze_ts_ns=freeze,
+    )
+
+    # Discovery access <= freeze succeeds
+    meta = reader.load_metadata(end_ts_ns=freeze, caller="unit")
+    assert meta["markets"] == []
+
+    # Holdout access without unlock raises HoldoutAccessError
+    with pytest.raises(HoldoutAccessError):
+        reader.load_metadata(end_ts_ns=freeze + 1, caller="unit")
+
+    # One-time unlock succeeds and marks holdout consumed
+    meta2 = reader.load_metadata(end_ts_ns=freeze + 1, caller="unit", holdout_unlock=True, unlock_reason="final_test")
+    assert meta2["markets"] == []
+    assert reg.is_holdout_consumed("forward_holdout_v1.2") is True
+
+    # Second attempt even WITH unlock fails permanently
+    with pytest.raises(HoldoutConsumedError):
+        reader.load_metadata(end_ts_ns=freeze + 1, caller="unit", holdout_unlock=True, unlock_reason="retry")
+    reg.close()
+
+
+def test_amendment1_mechanical_exclusions():
+    markets = [
+        {"slug": "ok", "start_ts_ns": 1000, "end_ts_ns": 901_000_000_000, "winning_outcome": "Up", "price_to_beat": 90000.0},
+        {"slug": "bad_gap", "start_ts_ns": 1_000_000_000_000, "end_ts_ns": 1_900_000_000_000, "winning_outcome": "Down", "price_to_beat": 90000.0},
+        {"slug": "bad_drift", "start_ts_ns": 2_000_000_000_000, "end_ts_ns": 2_900_000_000_000, "winning_outcome": "Up", "price_to_beat": 90000.0},
+        {"slug": "bad_book", "start_ts_ns": 3_000_000_000_000, "end_ts_ns": 3_900_000_000_000, "winning_outcome": "Up", "price_to_beat": 90000.0},
+    ]
+    books = {
+        "ok": [{"recv_ts_ns": 500_000_000_000, "best_bid": 0.49, "best_ask": 0.51}],
+        "bad_gap": [{"recv_ts_ns": 1_500_000_000_000, "best_bid": 0.49, "best_ask": 0.51}],
+        "bad_drift": [{"recv_ts_ns": 2_500_000_000_000, "best_bid": 0.49, "best_ask": 0.51}],
+        "bad_book": [{"recv_ts_ns": 3_500_000_000_000, "best_bid": 0.55, "best_ask": 0.50}],  # crossed!
+    }
+    report = PointInTimeReader.evaluate_exclusions(
+        markets=markets,
+        gaps=[{"recv_ts_ns": 1_200_000_000_000, "gap_duration_ms": 6500.0}],
+        clock_drifts=[{"ts_ns": 2_200_000_000_000, "offset_ms": 145.0}],
+        books_by_slug=books,
+        decision_offset_from_end_s=300.0,
+    )
+    assert [m["slug"] for m in report.included_markets] == ["ok"]
+    assert len(report.excluded_markets) == 3
+    assert report.counts_by_reason["feed_gap_gt_5s"] == 1
+    assert report.counts_by_reason["clock_drift_gt_100ms"] == 1
+    assert report.counts_by_reason["unsynced_or_crossed_book"] == 1
+
+
+def test_time_versioned_fee_engine():
+    s1 = FeeSchedule(captured_ts_ns=100, fee_type="v1", rate=0.05, exponent=1.0, taker_only=True, rebate_rate=0.2)
+    s2 = FeeSchedule(captured_ts_ns=500, fee_type="v2", rate=0.10, exponent=1.0, taker_only=True, rebate_rate=0.2)
+    eng = TimeVersionedFeeEngine([s2, s1])
+
+    assert eng.get_schedule_asof(200).fee_type == "v1"
+    assert eng.get_schedule_asof(600).fee_type == "v2"
+
+    # At p=0.50, 100 shares: fee = 100 * 0.05 * 0.25 = $1.25
+    fee_v1 = eng.compute_fee_usd(shares=100.0, price=0.50, is_maker=False, schedule=s1)
+    assert abs(fee_v1 - 1.25) < 1e-9
+    # Base case maker pays 0.0 (no rebate)
+    assert eng.compute_fee_usd(shares=100.0, price=0.50, is_maker=True, schedule=s1) == 0.0
+    # Sensitivity with rebate enabled returns negative cost
+    assert eng.compute_fee_usd(shares=100.0, price=0.50, is_maker=True, schedule=s1, include_rebate=True) < 0.0
+
+
+def test_conservative_taker_and_maker_fills_and_settlement():
+    sched = FeeSchedule(0, "t", 0.05, 1.0, True, 0.2)
+    book = OrderBookView(
+        bids=((0.49, 100.0),),
+        asks=((0.50, 40.0), (0.52, 100.0)),  # 40*0.50 = $20 at 0.50, rest at 0.52
+        recv_ts_ns=1000,
+        synced=True,
+    )
+    fill = walk_book_taker(
+        book=book,
+        side="BUY",
+        size_usd=46.0,  # $20 at 0.50 (40 sh) + $26 at 0.52 (50 sh) = 90 sh, avg ~0.5111
+        tick_size=0.01,
+        min_order_size=5.0,
+        fee_schedule=sched,
+    )
+    assert fill.filled is True
+    assert fill.partial is False
+    assert abs(fill.filled_shares - 90.0) < 1e-6
+    assert fill.slippage_pp > 0.01
+
+    # Settlement on win vs loss
+    pnl_win = settle_binary_position(
+        outcome_bought="Up", side="BUY", filled_shares=90.0, filled_usd=46.0, fee_usd=fill.fee_usd, winning_outcome="Up"
+    )
+    pnl_loss = settle_binary_position(
+        outcome_bought="Up", side="BUY", filled_shares=90.0, filled_usd=46.0, fee_usd=fill.fee_usd, winning_outcome="Down"
+    )
+    assert pnl_win > 40.0
+    assert pnl_loss < -46.0
+
+    # Maker last-in-queue: 100 ahead, only 80 traded at 0.50 -> UNFILLED
+    unfilled = simulate_maker_fill(
+        side="BUY",
+        limit_price=0.50,
+        size_shares=20.0,
+        resting_depth_ahead=100.0,
+        future_trades=[{"recv_ts_ns": 2000, "price": 0.50, "size": 80.0}],
+        entry_ts_ns=1000,
+        expiry_ts_ns=5000,
+        fee_schedule=sched,
+        queue_mode="base",
+    )
+    assert unfilled.filled is False
+
+    # 115 traded at 0.50 -> partial fill of 15 shares
+    part = simulate_maker_fill(
+        side="BUY",
+        limit_price=0.50,
+        size_shares=20.0,
+        resting_depth_ahead=100.0,
+        future_trades=[{"recv_ts_ns": 2000, "price": 0.50, "size": 115.0}],
+        entry_ts_ns=1000,
+        expiry_ts_ns=5000,
+        fee_schedule=sched,
+        queue_mode="base",
+    )
+    assert part.filled is True
+    assert part.partial is True
+    assert abs(part.filled_shares - 15.0) < 1e-6
+
+
+def test_adversarial_risk_and_kelly_hard_limits():
+    # Hard Kelly cap > 0.25 must raise ValidationError
+    with pytest.raises(ValidationError):
+        RiskConfig(max_kelly_fraction=0.50)
+
+    assert abs(binary_kelly_fraction(0.60, 0.50) - 0.20) < 1e-9
+
+    cfg = RiskConfig(max_bet_usd=50.0, daily_loss_limit_usd=100.0, max_spread=0.05)
+    mgr = RiskManager(cfg)
+    sched = FeeSchedule(0, "t", 0.05, 1.0, True, 0.2)
+    good_book = OrderBookView(bids=((0.49, 200.0),), asks=((0.51, 200.0),), recv_ts_ns=1000_000_000, synced=True)
+    ctx = DecisionContext(
+        decision_ts_ns=1000_500_000,
+        market_slug="btc-15m-1",
+        condition_id="0x1",
+        asset="btc",
+        strike_price=90000.0,
+        window_start_ts_ns=0,
+        window_end_ts_ns=900_000_000_000,
+        seconds_to_expiry=300.0,
+        tick_size=0.01,
+        min_order_size=5.0,
+        fee_schedule=sched,
+        spot_price=90100.0,
+        spot_recv_ts_ns=1000_400_000,
+        realized_vol_per_sqrt_s=0.0002,
+        up_book=good_book,
+        down_book=good_book,
+    )
+    port = PortfolioState(equity_usd=1000.0, peak_equity_usd=1000.0)
+
+    # 1. Adversarial strategy requests $9999 -> clamped to <= max_bet_usd ($50)
+    big_intent = OrderIntent("Up", "BUY", "TAKER", 0.51, 9999.0, 0.70, 0.50, 0.19)
+    d1 = mgr.evaluate_and_size(big_intent, ctx, port)
+    assert d1.approved is True
+    assert d1.sized_usd <= 50.0
+    assert mgr.trigger_counts["max_bet_clamped"] == 1
+
+    # 2. Fat-finger price 0.995 -> rejected
+    ff_intent = OrderIntent("Up", "BUY", "TAKER", 0.995, 20.0, 0.999, 0.99, 0.004)
+    assert mgr.evaluate_and_size(ff_intent, ctx, port).reason == "fat_finger_price_bounds"
+
+    # 3. Daily loss limit breached -> rejected
+    port.daily_pnl_usd = -120.0
+    assert mgr.evaluate_and_size(big_intent, ctx, port).reason == "daily_loss_limit"
+
+
+def test_registry_refuses_unregistered_and_enforces_budget(tmp_path):
+    reg = ExperimentRegistry(tmp_path / "exp.sqlite")
+    runner = ExperimentRunner(registry=reg, max_trials_per_run=1)
+    fe = TimeVersionedFeeEngine([])
+
+    with pytest.raises(UnregisteredHypothesisError):
+        runner.run_experiment(
+            hypothesis_id="UNREGISTERED-1",
+            strategy=Always50Strategy(),
+            markets=[],
+            n_markets_total=0,
+            n_markets_excluded=0,
+            spot_rows=[],
+            poly_snaps_by_slug={},
+            poly_trades_by_slug={},
+            binance_trades=[],
+            fee_engine=fe,
+            risk_config=RiskConfig(),
+            sim_config=SimulationConfig(),
+            forecast_probs_by_slug={},
+            market_probs_by_slug={},
+            data_window_hash="abc",
+        )
+
+    reg.register_hypothesis(hypothesis_id="H1", title="Test", module="R1", description="d")
+    out = runner.run_experiment(
+        hypothesis_id="H1",
+        strategy=Always50Strategy(),
+        markets=[],
+        n_markets_total=0,
+        n_markets_excluded=0,
+        spot_rows=[],
+        poly_snaps_by_slug={},
+        poly_trades_by_slug={},
+        binance_trades=[],
+        fee_engine=fe,
+        risk_config=RiskConfig(),
+        sim_config=SimulationConfig(),
+        forecast_probs_by_slug={},
+        market_probs_by_slug={},
+        data_window_hash="abc",
+    )
+    assert out["trial_number"] == 1
+    assert reg.get_trial_count() == 1
+
+    # Second run exceeds max_trials_per_run=1
+    with pytest.raises(ComputeBudgetExceededError):
+        runner.run_experiment(
+            hypothesis_id="H1",
+            strategy=Always50Strategy(),
+            markets=[],
+            n_markets_total=0,
+            n_markets_excluded=0,
+            spot_rows=[],
+            poly_snaps_by_slug={},
+            poly_trades_by_slug={},
+            binance_trades=[],
+            fee_engine=fe,
+            risk_config=RiskConfig(),
+            sim_config=SimulationConfig(),
+            forecast_probs_by_slug={},
+            market_probs_by_slug={},
+            data_window_hash="abc",
+        )
+    reg.close()

@@ -53,6 +53,13 @@
       outcomes_tally: "Utfall hittills (Up vs Down)",
       power_title: "Statistisk styrka (Module J)",
       honest_disclaimer: "Tidiga siffror och enstaka utfall är INTE bevis på en edge. Slutsatser dras först efter avslutad inspelning och ett enda test på den orörda holdout-datan.",
+      research_title: "Forskning (Offline-simulering)",
+      research_sub: "Registrerade hypoteser, globalt antal försök och ärligaste resultat med 95% konfidensintervall.",
+      res_experiments: "Körda experiment",
+      res_trials: "Globalt antal försök",
+      res_best_roi: "Bästa ärliga ROI",
+      res_best_ci: "95% CI (klustrat)",
+      backtest_warning: "Backtest-resultat är övre gränser, inte prognoser. Inget resultat får styra riktig handel utan godkänt framåtblickande holdout-test.",
       help_title: "Så fungerar det här & Ordlista",
       guide_title: "Studien i 5 enkla steg",
       step1_t: "1. Spela in (28 dagar)",
@@ -123,6 +130,13 @@
       outcomes_tally: "Outcomes so far (Up vs Down)",
       power_title: "Statistical power (Module J)",
       honest_disclaimer: "Early numbers are NOT proof of an edge. Conclusions are drawn only after recording ends and a single test on the untouched holdout.",
+      research_title: "Research (Offline Simulation)",
+      research_sub: "Registered hypotheses, global trial counter, and best honest result with 95% confidence interval.",
+      res_experiments: "Experiments run",
+      res_trials: "Global trial counter",
+      res_best_roi: "Best honest ROI",
+      res_best_ci: "95% CI (clustered)",
+      backtest_warning: "Backtest results are upper bounds, not forecasts. No result qualifies for live trading without passing the untouched forward holdout.",
       help_title: "How this works & Glossary",
       guide_title: "The study in 5 simple steps",
       step1_t: "1. Record (28 days)",
@@ -513,6 +527,21 @@
       state.lang === "sv"
         ? `Du har ${col.resolved_markets ?? 0} av ca ${col.power_target_markets ?? 400} oberoende marknader som behövs för att kunna avgöra om en edge finns.`
         : `You have ${col.resolved_markets ?? 0} of ~${col.power_target_markets ?? 400} independent markets needed to detect a meaningful edge.`;
+
+    // 10. Research ("Forskning") summary
+    const res = d.research || {};
+    document.getElementById("res-trials-pill").textContent =
+      `${res.global_trials ?? 0} ${state.lang === "sv" ? "försök" : "trials"}`;
+    animateCounter(document.getElementById("res-exp-cnt"), res.experiments_count ?? 0);
+    animateCounter(document.getElementById("res-trial-cnt"), res.global_trials ?? 0);
+    const best = res.best;
+    if (best && best.net_roi != null) {
+      document.getElementById("res-best-roi").textContent = `${best.hypothesis_id}: ${(best.net_roi * 100).toFixed(1)}%`;
+      document.getElementById("res-best-ci").textContent = `[${(best.ci_low * 100).toFixed(0)}%, ${(best.ci_high * 100).toFixed(0)}%]`;
+    } else {
+      document.getElementById("res-best-roi").textContent = "--";
+      document.getElementById("res-best-ci").textContent = "--";
+    }
 
     // Plain events drawer
     document.getElementById("plain-events-list").innerHTML = (d.plain_events || [])

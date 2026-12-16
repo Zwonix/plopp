@@ -1,0 +1,92 @@
+# Phase 2 Research Report — Offline Simulation & R1 Primary Study
+
+- **Generated (UTC)**: 2026-12-16
+- **Pre-Registration Reference**: [docs/preregistration.md](preregistration.md) (`prereg-v1.2`, freeze cutoff `T_freeze = 2026-12-16T21:00:00Z`)
+- **Code Commit (Discovery Freeze)**: `cccbf93`
+- **Global Trial Counter (`research_out/experiments.sqlite`)**: `18` trials executed
+- **Scope**: Read-only offline replay simulation only. Zero live trading, zero private keys, zero wallet integration.
+
+---
+
+## Executive Summary (Svenska)
+
+**Slutsats efter R1 (Primär hypotes): INGEN SÄKERSTÄLLD EDGE HITTAD — BEFORDRAS INTE TILL FAS 3.**
+
+På det frysta discovery-urvalet (~22,5 timmar, `61` BTC 15m-marknader varav `49` klarade Amendment 1:s mekaniska datakvalitetsregler och `12` / `19,7%` exkluderades) slår **Polymarkets eget marknadspris** (`Brier = 0,1076`, `Log Loss = 0,3287`, kalibreringslutning `0,99`) samtliga R1-modeller (`R1-0` till `R1-6`) i prognosprecision. Den frysta basmodellen `R1-0` gav `+3,67%` netto-ROI över endast `17` avslut men med ett extremt brett 95% konfidensintervall (`[-62,1%, +144,7%]`), Deflated Sharpe = `0,028`, instabila tidsblock (`[+99%, -10%, -35%]`) och `21` träffar på den hårda dagsförlustspärren. Samtliga GLM-tillägg (`R1-1`–`R1-6`) överanpassade på `N = 49` och gav `-80%` till `-94%` netto-ROI. Dessutom skilde sig Binance-spot från det officiella Chainlink 60s TWAP-utfallet i `7` av `49` marknader (`14,3%`). Med `N_eff = 17` jämfört med `N_req = 4 900` oberoende spel för att påvisa 2 procentenheters edge är urvalet kraftigt underdimensionerat.
+
+---
+
+## Executive Summary (English)
+
+**Conclusion after R1 (Primary Hypothesis): NO TRADABLE EDGE FOUND — DOES NOT PASS PROMOTION GATE.**
+
+On the frozen ~22.5h discovery set (`61` BTC 15m markets total; `49` included, `12` / `19.7%` mechanically excluded per Amendment 1), **Polymarket's mid-price itself** (`Brier = 0.1076`, `Log Loss = 0.3287`, calibration slope `0.9896`) outperformed **every** R1 model (`R1-0` through `R1-6`) out-of-sample. Frozen naive `R1-0` produced `+3.67%` net ROI over `17` trades with a wide block-bootstrap 95% CI `[-62.1%, +144.7%]`, Deflated Sharpe `0.0276`, unstable 3-block signs (`[+99.3%, -10.2%, -34.9%]`), and `21` daily-loss-limit triggers. Every one-at-a-time GLM addition (`R1-1`–`R1-6`) lost `-80%` to `-94%` net ROI due to overfitting on `N = 49` windows. Furthermore, Binance spot close disagreed with the official Chainlink 60s TWAP resolution in `7 / 49` (`14.3%`) windows. With `N_eff = 17` vs `N_req = 4,900` required for 2 pp power, the dataset is severely underpowered and the forward holdout remains strictly untouched.
+
+---
+
+## 1. Data-Quality Exclusions (Amendment 1 Mechanical Rules)
+
+- **Total Discovery Markets (`<= 2026-12-16T21:00:00Z`)**: `61`
+- **Included Markets**: `49` (`80.3%`)
+- **Excluded Markets**: `12` (`19.7%`)
+  - `clock_drift_gt_100ms`: `8`
+  - `unsynced_or_missing_book`: `3`
+  - `unsynced_or_crossed_book`: `1`
+  - `feed_gap_gt_5s`: `1`
+  - `unverified_resolution_or_strike`: `1`
+- **Measured CLOB RTT (`eu-north-se-local`)**: `p50 = 64.50 ms`, `p95 = 115.62 ms`.
+- **Oracle vs. Binance Close Disagreements**: `7 / 49` (`14.3%`) included windows.
+
+---
+
+## 2. R1 Primary Study & Baselines (BTC 15m Executable Taker, `T = 300s` to Expiry)
+
+| ID | Description | Trades (`N_eff`) | Net ROI | 95% Clustered CI | Brier (Mkt = `0.1076`) | Log Loss (Mkt = `0.3287`) | DM `p` (vs Mkt) | DSR | 3-Block Stable | Keep? |
+|---|---|---:|---:|---|---:|---:|---:|---:|---|---|
+| `BASE-50` | Always 50% | 0 | 0.00% | `[0.0%, 0.0%]` | `0.2500` | `0.6932` | `0.000` (worse) | `0.000` | No | Baseline |
+| `BASE-RAND` | Random Taker | 12 | +89.42% | `[-48.7%, +249.9%]` | `0.2500` | `0.6932` | `0.000` (worse) | `0.225` | No | Baseline |
+| `BASE-MKT` | Market Mid Forecast | 0 | 0.00% | `[0.0%, 0.0%]` | **`0.1076`** | **`0.3287`** | `1.000` | `0.000` | No | Benchmark |
+| `BASE-FAV` | Buy Favorite | 19 | +1.52% | `[-15.8%, +15.6%]` | `0.4128` | `1.4943` | `0.000` (worse) | `0.057` | No | Baseline |
+| `R1-0` | Frozen Naive $\Phi$ | 17 | +3.67% | `[-62.1%, +144.7%]` | `0.1305` | `0.4001` | `0.245` | `0.028` | No (`+0.99, -0.10, -0.35`) | Benchmark |
+| `R1-1` | + TWAP-60s GLM | 23 | -80.40% | `[-104.2%, +78.4%]` | `0.1134` | `0.3625` | `0.319` | `0.013` | No | **Reject** |
+| `R1-2` | + Order-Book Imb | 19 | -84.78% | `[-104.4%, -12.5%]` | `0.1202` | `0.3804` | `0.037` (worse) | `0.005` | Yes (all neg) | **Reject** |
+| `R1-3` | + Trade-Flow Imb | 11 | -93.80% | `[-104.4%, +198.8%]` | `0.1223` | `0.3831` | `0.047` (worse) | `0.014` | No | **Reject** |
+| `R1-4` | + 5s Lead-Lag Spot | 18 | -85.34% | `[-104.5%, -34.6%]` | `0.1145` | `0.3662` | `0.232` | `0.002` | Yes (all neg) | **Reject** |
+| `R1-5` | + Jump / Vol Ratio | 16 | -81.83% | `[-104.3%, +118.7%]` | `0.1211` | `0.3830` | `0.053` | `0.010` | No | **Reject** |
+| `R1-6` | + Intraday Vol | 15 | -84.86% | `[-104.0%, +0.8%]` | `0.1251` | `0.3850` | `0.056` | `0.004` | Yes (all neg) | **Reject** |
+
+---
+
+## 3. PnL Decomposition & Risk-Layer Triggers (`R1-0`)
+
+- **Turnover**: `$824.23` across `17` trades (`final equity = $1,030.21`, max drawdown `16.64%` over `8` windows, profit factor `1.082`).
+- **Decomposition**:
+  - Gross before costs: `+$48.90`
+  - Time-versioned Taker Fees (`rate=0.05, exp=1`): `-$16.53` (`2.01%` of turnover)
+  - Book-walk Slippage: `-$2.16`
+  - Measured Latency Arrival Slippage: `$0.00` (5-minute-before-expiry snapshots rarely shifted within 65 ms)
+  - Net Realized PnL: `+$30.21` (`+3.67%` ROI, CI straddles zero heavily)
+- **Hard Risk-Layer Triggers (`R1-0`)**: `daily_loss_limit: 21`, `stale_data_lockout: 4`.
+
+---
+
+## 4. Sensitivity Grid (`R1-0`)
+
+| Scenario | Trades | Net ROI | 95% Clustered CI | Net PnL ($) | Fees ($) |
+|---|---:|---:|---|---:|---:|
+| Base (`p50 = 64.5 ms`, fee `1.0x`, slip `1.0x`) | 17 | +3.67% | `[-62.1%, +144.7%]` | +30.21 | 16.53 |
+| Fee `-50%` | 17 | +4.34% | `[-60.7%, +146.3%]` | +37.67 | 8.60 |
+| Fee `+50%` | 16 | +2.97% | `[-66.7%, +151.8%]` | +23.09 | 23.76 |
+| Latency `p95 = 115.6 ms` | 17 | +3.67% | `[-62.1%, +144.7%]` | +30.21 | 16.53 |
+| Latency `2x p95 = 231.2 ms` | 17 | +3.66% | `[-62.1%, +144.7%]` | +30.19 | 16.55 |
+| Slippage `+50%` | 17 | +3.54% | `[-62.2%, +144.7%]` | +29.23 | 16.50 |
+| **Pessimistic Corner** (`2x p95`, fee `1.5x`, slip `1.5x`) | 16 | +2.82% | `[-66.7%, +151.8%]` | +21.95 | 23.76 |
+
+---
+
+## 5. Where `R1` Would Likely Fail Live & Limitations
+
+1. **Market Efficiency**: Polymarket's implied mid-price already achieves `0.1076` Brier score and `0.99` calibration slope; simple parametric $\Phi$ models underperform it on both Brier and Log Loss.
+2. **Oracle Basis Risk**: `14.3%` (`7/49`) of windows resolved differently under Chainlink 60s TWAP vs. Binance spot close; any model relying on Binance spot without direct Chainlink TWAP streaming suffers basis noise near strike.
+3. **Severe Underpowering & Holiday Regime**: Only `49` included windows (`~22.5h`, single calendar day) vs. `N_req = 4,900` needed to confirm a 2 pp binary edge at 95% confidence / 80% power; holiday/regime stratification cannot yet be computed on < 1 day of data.
+4. **Pending Manual Verification**: All primary-source checks in [docs/verification.md](verification.md) remain unchecked by the researcher.

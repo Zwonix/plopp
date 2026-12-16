@@ -60,6 +60,52 @@ def _cached_data_growth(raw_dir: Path, free_bytes: int) -> dict[str, Any]:
     return res
 
 
+def _load_research_summary(db_path: Path = Path("research_out/experiments.sqlite")) -> dict[str, Any]:
+    """Read-only summary of Phase 2 experiments for the Dashboard 'Forskning' section."""
+    if not db_path.exists():
+        return {"global_trials": 0, "experiments_count": 0, "hypotheses_count": 0, "best": None, "recent": []}
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        tr = conn.execute("SELECT value FROM global_counters WHERE name = 'global_trials'").fetchone()
+        trials = int(tr["value"]) if tr else 0
+        n_exp = int(conn.execute("SELECT COUNT(*) FROM experiments").fetchone()[0])
+        n_hyp = int(conn.execute("SELECT COUNT(*) FROM hypotheses").fetchone()[0])
+        best_row = conn.execute(
+            """
+            SELECT experiment_id, hypothesis_id, trial_number, n_trades,
+                   net_roi, ci_low, ci_high, brier_model, brier_market, deflated_sharpe, created_utc
+            FROM experiments
+            WHERE status = 'completed' AND net_roi IS NOT NULL AND n_trades > 0
+            ORDER BY ci_low DESC, net_roi DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        recent = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT experiment_id, hypothesis_id, trial_number, n_trades,
+                       net_roi, ci_low, ci_high, brier_model, brier_market, created_utc
+                FROM experiments
+                ORDER BY trial_number DESC
+                LIMIT 8
+                """
+            ).fetchall()
+        ]
+        return {
+            "global_trials": trials,
+            "experiments_count": n_exp,
+            "hypotheses_count": n_hyp,
+            "best": dict(best_row) if best_row else None,
+            "recent": recent,
+        }
+    except Exception:
+        return {"global_trials": 0, "experiments_count": 0, "hypotheses_count": 0, "best": None, "recent": []}
+    finally:
+        conn.close()
+
+
 def collect_quality_metrics(
     config: AppConfig,
     live_state: LiveStateHub | None = None,
@@ -337,6 +383,7 @@ def collect_quality_metrics(
         "data_growth": data_growth,
         "collected": collected,
         "plain_events": plain_events,
+        "research": _load_research_summary(),
         "disk": disk_dict,
         "feeds": feeds,
         "gaps": gaps_summary,
