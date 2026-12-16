@@ -7,6 +7,7 @@ import base64
 import datetime as dt
 import hmac
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -41,12 +42,144 @@ _ALLOWED_STATIC = {
 }
 
 _GROWTH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_RAW_SCAN_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_RAW_CACHE_MIN_FILES = 500
+_RAW_CACHE_TTL_S = 60.0
 
 
 def _dir_size_bytes(path: Path) -> int:
     if not path.exists():
         return 0
-    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+    total = 0
+
+    def _walk(p: Path) -> None:
+        nonlocal total
+        with os.scandir(p) as it:
+            for entry in it:
+                if entry.is_dir(follow_symlinks=False):
+                    _walk(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".parquet"):
+                    total += int(entry.stat(follow_symlinks=False).st_size)
+
+    _walk(path)
+    return total
+
+
+def _scan_raw_parquet_metrics(
+    raw_dir: Path, free_bytes: int, *, use_cache: bool = True
+) -> dict[str, Any]:
+    """Single-pass os.scandir summary of .parquet files, ignoring non-Parquet archives (.rar/.tmp)."""
+    key = str(raw_dir.resolve())
+    now_m = time.monotonic()
+    if use_cache:
+        cached = _RAW_SCAN_CACHE.get(key)
+        if cached is not None:
+            cached_ts, cached_val = cached
+            if (
+                cached_val.get("parquet_file_count", 0) >= _RAW_CACHE_MIN_FILES
+                and (now_m - cached_ts) < _RAW_CACHE_TTL_S
+            ):
+                return cached_val
+
+    if not raw_dir.exists():
+        return {
+            "raw_bytes": 0,
+            "parquet_file_count": 0,
+            "partitions": {},
+            "partitions_detail": [],
+            "data_growth": compute_data_growth(raw_dir, free_bytes),
+        }
+
+    total_bytes = 0
+    file_count = 0
+    table_counts: dict[str, int] = {}
+    table_bytes: dict[tuple[str, str], int] = {}
+    hourly_bytes: dict[str, int] = {}
+    by_source: dict[str, dict[str, Any]] = {}
+    min_mtime: float | None = None
+    max_mtime: float | None = None
+
+    def _walk(cur_dir: Path, cur_src: str = "other", cur_tbl: str | None = None) -> None:
+        nonlocal total_bytes, file_count, min_mtime, max_mtime
+        with os.scandir(cur_dir) as it:
+            for entry in it:
+                name = entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    nxt_src = name.split("=", 1)[-1] if name.startswith("source=") else cur_src
+                    nxt_tbl = name.split("=", 1)[-1] if name.startswith("table=") else cur_tbl
+                    _walk(Path(entry.path), nxt_src, nxt_tbl)
+                elif entry.is_file(follow_symlinks=False) and name.endswith(".parquet"):
+                    st = entry.stat(follow_symlinks=False)
+                    sz = int(st.st_size)
+                    mtime = float(st.st_mtime)
+                    total_bytes += sz
+                    file_count += 1
+                    min_mtime = mtime if min_mtime is None else min(min_mtime, mtime)
+                    max_mtime = mtime if max_mtime is None else max(max_mtime, mtime)
+
+                    if cur_tbl is not None:
+                        tkey = f"{cur_src}.{cur_tbl}"
+                        table_counts[tkey] = table_counts.get(tkey, 0) + 1
+                        table_bytes[(cur_src, cur_tbl)] = table_bytes.get((cur_src, cur_tbl), 0) + sz
+
+                    s_ent = by_source.setdefault(
+                        cur_src, {"source": cur_src, "files": 0, "size_mb": 0.0, "_bytes": 0}
+                    )
+                    s_ent["files"] += 1
+                    s_ent["_bytes"] += sz
+
+                    hour_key = dt.datetime.fromtimestamp(mtime, tz=dt.timezone.utc).strftime(
+                        "%Y-%m-%d %H:00"
+                    )
+                    hourly_bytes[hour_key] = hourly_bytes.get(hour_key, 0) + sz
+
+    _walk(raw_dir)
+
+    partitions_detail = [
+        {
+            "source": src,
+            "table": tbl,
+            "files": table_counts.get(f"{src}.{tbl}", 0),
+            "size_mb": round(sz / (1024**2), 3),
+        }
+        for (src, tbl), sz in sorted(table_bytes.items())
+    ]
+
+    src_list = [
+        {"source": v["source"], "files": v["files"], "size_mb": round(v["_bytes"] / (1024**2), 3)}
+        for v in sorted(by_source.values(), key=lambda x: x["_bytes"], reverse=True)
+    ]
+
+    cum = 0
+    raw_series: list[dict[str, Any]] = []
+    for hour_key in sorted(hourly_bytes.keys()):
+        cum += hourly_bytes[hour_key]
+        raw_series.append({"label": hour_key[5:], "total_mb": round(cum / (1024**2), 3)})
+    series = downsample_series(raw_series, 60, "total_mb")
+
+    growth_mb_per_day = 0.0
+    projected_days_left: float | None = None
+    if min_mtime is not None and max_mtime is not None and total_bytes > 0:
+        span_days = max(1.0 / 24.0, (max_mtime - min_mtime) / 86400.0)
+        growth_mb_per_day = round((total_bytes / (1024**2)) / span_days, 2)
+        if growth_mb_per_day > 0.01:
+            free_mb = free_bytes / (1024**2)
+            projected_days_left = round(free_mb / growth_mb_per_day, 1)
+
+    res = {
+        "raw_bytes": total_bytes,
+        "parquet_file_count": file_count,
+        "partitions": table_counts,
+        "partitions_detail": partitions_detail,
+        "data_growth": {
+            "series": series,
+            "by_source": src_list,
+            "growth_mb_per_day": growth_mb_per_day,
+            "projected_days_left": projected_days_left,
+        },
+    }
+    _RAW_SCAN_CACHE[key] = (now_m, res)
+    return res
 
 
 def _cached_data_growth(raw_dir: Path, free_bytes: int) -> dict[str, Any]:
@@ -125,6 +258,124 @@ def _load_research_summary(db_path: Path = Path("research_out/experiments.sqlite
         conn.close()
 
 
+def _read_health_sql_snapshot(db_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
+    """Read lightweight feed, recent-gap, and clock-drift rows for health checks."""
+    feeds: list[dict[str, Any]] = []
+    gap_events_recent: list[dict[str, Any]] = []
+    latest_drift: dict[str, Any] | None = None
+    if not db_path.exists():
+        return feeds, gap_events_recent, latest_drift
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        run_row = conn.execute(
+            "SELECT started_ts_ns, stopped_ts_ns FROM recorder_runs ORDER BY started_ts_ns DESC LIMIT 1"
+        ).fetchone()
+        run_elapsed_s = None
+        if run_row:
+            end_ns = run_row["stopped_ts_ns"] or int(
+                dt.datetime.now(dt.timezone.utc).timestamp() * 1e9
+            )
+            run_elapsed_s = max(1.0, (end_ns - run_row["started_ts_ns"]) / 1e9)
+
+        for r in conn.execute("SELECT * FROM feed_heartbeats ORDER BY feed").fetchall():
+            uptime_s = float(r["uptime_seconds"])
+            uptime_pct = min(100.0, (uptime_s / run_elapsed_s) * 100.0) if run_elapsed_s else None
+            msg_rate = float(r["total_messages"]) / uptime_s if uptime_s > 0 else 0.0
+            feeds.append(
+                {
+                    "feed": r["feed"],
+                    "connected": bool(r["connected"]),
+                    "uptime_seconds": round(uptime_s, 1),
+                    "uptime_pct": round(uptime_pct, 2) if uptime_pct is not None else None,
+                    "total_messages": int(r["total_messages"]),
+                    "msg_rate_per_s": round(msg_rate, 2),
+                    "gap_count": int(r["gap_count"]),
+                    "last_msg_ts_ns": r["last_msg_ts_ns"],
+                }
+            )
+
+        for r in conn.execute(
+            """
+            SELECT id, recv_ts_ns, feed, stream, reason, expected_seq, actual_seq, gap_duration_ms, details
+            FROM gap_events
+            ORDER BY id DESC
+            LIMIT 200
+            """
+        ).fetchall():
+            gap_events_recent.append(dict(r))
+
+        cd_row = conn.execute(
+            "SELECT ts_ns, source, offset_ms, error FROM clock_drift ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if cd_row:
+            latest_drift = dict(cd_row)
+    finally:
+        conn.close()
+    return feeds, gap_events_recent, latest_drift
+
+
+def _merge_banner_feeds(
+    feeds: list[dict[str, Any]], live_snapshot: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    if live_snapshot and live_snapshot.get("feeds"):
+        return [
+            {
+                **lf,
+                "uptime_pct": next(
+                    (f.get("uptime_pct") for f in feeds if f["feed"] == lf["feed"]),
+                    100.0 if lf.get("connected") else 0.0,
+                ),
+            }
+            for lf in live_snapshot["feeds"]
+        ]
+    return feeds
+
+
+def collect_fast_health(
+    config: AppConfig,
+    live_state: LiveStateHub | None = None,
+    demo_generator: DemoDataGenerator | None = None,
+) -> dict[str, Any]:
+    """Zero-Parquet-scan /health evaluator (safe for 5s Docker healthcheck even at 3M+ files)."""
+    if demo_generator is not None:
+        payload = demo_generator.snapshot()
+        banner = payload.get("banner", {})
+        level = banner.get("level", "ok")
+        return {
+            "status": level,
+            "code": 200,
+            "region": config.region,
+            "mode": payload.get("mode", "demo"),
+            "uptime_24h_pct": banner.get("uptime_24h_pct"),
+        }
+
+    disk = check_disk_usage(config.data_dir)
+    feeds, gap_events_recent, latest_drift = _read_health_sql_snapshot(config.metadata_db_path)
+    mode = "live" if live_state is not None else "historical"
+    live_snapshot = live_state.snapshot() if live_state is not None else None
+    banner_feeds = _merge_banner_feeds(feeds, live_snapshot)
+    banner = evaluate_system_status(
+        feeds=banner_feeds,
+        recent_gaps=gap_events_recent,
+        latest_drift_ms=latest_drift.get("offset_ms") if latest_drift else None,
+        disk_used_pct=round(disk.used_percent, 2),
+        thresholds=config.telemetry.dashboard_thresholds,
+        mode=mode,
+        now_ns=time.time_ns(),
+    )
+    level = banner.get("level", "ok")
+    status_code = 503 if mode == "live" and level == "error" else 200
+    return {
+        "status": level,
+        "code": status_code,
+        "region": config.region,
+        "mode": mode,
+        "uptime_24h_pct": banner.get("uptime_24h_pct"),
+    }
+
+
 def collect_quality_metrics(
     config: AppConfig,
     live_state: LiveStateHub | None = None,
@@ -132,30 +383,12 @@ def collect_quality_metrics(
     """Read SQLite metadata, Parquet partition stats, and optional live state."""
     db_path = config.metadata_db_path
     disk = check_disk_usage(config.data_dir)
-    raw_bytes = _dir_size_bytes(config.raw_data_dir)
-    parquet_files = (
-        list(config.raw_data_dir.rglob("*.parquet")) if config.raw_data_dir.exists() else []
-    )
-
-    table_counts: dict[str, int] = {}
-    partitions_detail: list[dict[str, Any]] = []
-    if config.raw_data_dir.exists():
-        for tbl_dir in sorted(config.raw_data_dir.glob("source=*/table=*")):
-            if tbl_dir.is_dir():
-                src = tbl_dir.parent.name.split("=", 1)[-1]
-                tbl = tbl_dir.name.split("=", 1)[-1]
-                key = f"{src}.{tbl}"
-                files = list(tbl_dir.rglob("*.parquet"))
-                size_bytes = sum(f.stat().st_size for f in files if f.is_file())
-                table_counts[key] = table_counts.get(key, 0) + len(files)
-                partitions_detail.append(
-                    {
-                        "source": src,
-                        "table": tbl,
-                        "files": len(files),
-                        "size_mb": round(size_bytes / (1024**2), 3),
-                    }
-                )
+    raw_scan = _scan_raw_parquet_metrics(config.raw_data_dir, disk.free_bytes)
+    raw_bytes = int(raw_scan["raw_bytes"])
+    parquet_file_count = int(raw_scan["parquet_file_count"])
+    table_counts: dict[str, int] = raw_scan["partitions"]
+    partitions_detail: list[dict[str, Any]] = raw_scan["partitions_detail"]
+    data_growth: dict[str, Any] = raw_scan["data_growth"]
 
     feeds: list[dict[str, Any]] = []
     gaps_summary: list[dict[str, Any]] = []
@@ -332,26 +565,13 @@ def collect_quality_metrics(
         "used_percent": round(disk.used_percent, 2),
         "free_gb": round(disk.free_bytes / (1024**3), 2),
         "raw_data_mb": round(raw_bytes / (1024**2), 3),
-        "parquet_file_count": len(parquet_files),
+        "parquet_file_count": parquet_file_count,
         "partitions": table_counts,
         "partitions_detail": partitions_detail,
     }
 
     # Prefer live feed stats when evaluating live banner
-    banner_feeds = (
-        [
-            {
-                **lf,
-                "uptime_pct": next(
-                    (f.get("uptime_pct") for f in feeds if f["feed"] == lf["feed"]),
-                    100.0 if lf.get("connected") else 0.0,
-                ),
-            }
-            for lf in live_snapshot["feeds"]
-        ]
-        if live_snapshot and live_snapshot.get("feeds")
-        else feeds
-    )
+    banner_feeds = _merge_banner_feeds(feeds, live_snapshot)
     banner = evaluate_system_status(
         feeds=banner_feeds,
         recent_gaps=gap_events_recent,
@@ -383,7 +603,6 @@ def collect_quality_metrics(
         mode=mode,
         now_ns=now_ns,
     )
-    data_growth = _cached_data_growth(config.raw_data_dir, disk.free_bytes)
     plain_events = build_plain_event_feed(
         markets_list=markets_list,
         gap_events=gap_events_recent,
@@ -542,20 +761,8 @@ def create_dashboard_app(
         return collect_quality_metrics(config, live_state)
 
     async def handle_health(_: web.Request) -> web.Response:
-        payload = await asyncio.to_thread(_current_snapshot_sync)
-        banner = payload.get("banner", {})
-        level = banner.get("level", "ok")
-        status_code = 503 if payload.get("mode") == "live" and level == "error" else 200
-        return web.json_response(
-            {
-                "status": level,
-                "code": status_code,
-                "region": config.region,
-                "mode": payload.get("mode"),
-                "uptime_24h_pct": banner.get("uptime_24h_pct"),
-            },
-            status=status_code,
-        )
+        res = await asyncio.to_thread(collect_fast_health, config, live_state, demo_generator)
+        return web.json_response(res, status=int(res["code"]))
 
     async def handle_api_status(_: web.Request) -> web.Response:
         payload = await asyncio.to_thread(_current_snapshot_sync)

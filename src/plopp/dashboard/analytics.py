@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -734,28 +735,38 @@ def compute_data_growth(raw_dir: Path, free_bytes: int) -> dict[str, Any]:
     max_mtime = None
     total_bytes = 0
 
-    for pq in raw_dir.rglob("*.parquet"):
-        if not pq.is_file():
-            continue
-        st = pq.stat()
-        sz = int(st.st_size)
-        total_bytes += sz
-        mtime = float(st.st_mtime)
-        min_mtime = mtime if min_mtime is None else min(min_mtime, mtime)
-        max_mtime = mtime if max_mtime is None else max(max_mtime, mtime)
+    def _walk_parquet(root: Path) -> None:
+        nonlocal min_mtime, max_mtime, total_bytes
+        with os.scandir(root) as it:
+            for entry in it:
+                if entry.is_dir(follow_symlinks=False):
+                    _walk_parquet(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".parquet"):
+                    st = entry.stat(follow_symlinks=False)
+                    sz = int(st.st_size)
+                    total_bytes += sz
+                    mtime = float(st.st_mtime)
+                    min_mtime = mtime if min_mtime is None else min(min_mtime, mtime)
+                    max_mtime = mtime if max_mtime is None else max(max_mtime, mtime)
 
-        # Extract source=<name> from path parts
-        src = "other"
-        for part in pq.parts:
-            if part.startswith("source="):
-                src = part.split("=", 1)[-1]
-                break
-        entry = by_source.setdefault(src, {"source": src, "files": 0, "size_mb": 0.0, "_bytes": 0})
-        entry["files"] += 1
-        entry["_bytes"] += sz
+                    pq_parts = Path(entry.path).parts
+                    src = "other"
+                    for part in pq_parts:
+                        if part.startswith("source="):
+                            src = part.split("=", 1)[-1]
+                            break
+                    e = by_source.setdefault(
+                        src, {"source": src, "files": 0, "size_mb": 0.0, "_bytes": 0}
+                    )
+                    e["files"] += 1
+                    e["_bytes"] += sz
 
-        hour_key = dt.datetime.fromtimestamp(mtime, tz=dt.timezone.utc).strftime("%Y-%m-%d %H:00")
-        hourly_bytes[hour_key] = hourly_bytes.get(hour_key, 0) + sz
+                    hour_key = dt.datetime.fromtimestamp(mtime, tz=dt.timezone.utc).strftime(
+                        "%Y-%m-%d %H:00"
+                    )
+                    hourly_bytes[hour_key] = hourly_bytes.get(hour_key, 0) + sz
+
+    _walk_parquet(raw_dir)
 
     src_list = []
     for v in sorted(by_source.values(), key=lambda x: x["_bytes"], reverse=True):

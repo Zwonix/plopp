@@ -13,7 +13,12 @@ from plopp.dashboard.analytics import (
 )
 from plopp.dashboard.demo import DemoDataGenerator
 from plopp.dashboard.live_state import LiveStateHub
-from plopp.dashboard.quality import collect_quality_metrics, create_dashboard_app
+from plopp.dashboard.quality import (
+    _RAW_SCAN_CACHE,
+    collect_fast_health,
+    collect_quality_metrics,
+    create_dashboard_app,
+)
 from plopp.storage.metadata_db import MetadataDB
 
 
@@ -292,3 +297,63 @@ def test_collect_quality_metrics_historical_mode(tmp_data_dir):
     assert m["live"] is None
     assert m["region"] == "hist-region"
     assert len(m["feed_cards"]) == 7
+
+
+@pytest.mark.asyncio
+async def test_health_fast_skips_raw_disk_glob_and_reports_503_on_drift(tmp_data_dir, monkeypatch):
+    cfg = AppConfig(
+        region="fast-health",
+        data_dir=tmp_data_dir,
+        metadata_db_path=tmp_data_dir / "metadata.sqlite",
+    )
+    db = MetadataDB(cfg.metadata_db_path)
+    await db.connect()
+    await db.insert_clock_drift(
+        {
+            "ts_ns": 1_700_000_000_000_000_000,
+            "source": "w32tm",
+            "offset_ms": -150.0,
+            "error": None,
+        }
+    )
+    await db.close()
+
+    hub = LiveStateHub(run_id="r-fast", region="fast-health")
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("/health must never invoke collect_quality_metrics or raw Parquet scans")
+
+    monkeypatch.setattr("plopp.dashboard.quality.collect_quality_metrics", _boom)
+    monkeypatch.setattr("plopp.dashboard.quality._scan_raw_parquet_metrics", _boom)
+
+    app = create_dashboard_app(cfg, live_state=hub)
+    async with TestClient(TestServer(app)) as client:
+        r_health = await client.get("/health")
+        assert r_health.status == 503
+        body = await r_health.json()
+        assert body["status"] == "error"
+        assert body["mode"] == "live"
+
+
+def test_raw_disk_scan_ignores_non_parquet_and_matches_partitions(tmp_data_dir):
+    _RAW_SCAN_CACHE.clear()
+    raw_tbl = tmp_data_dir / "raw" / "source=polymarket" / "table=polymarket_trades" / "date=2026-12-16"
+    raw_tbl.mkdir(parents=True, exist_ok=True)
+    pq_file = raw_tbl / "part-test.parquet"
+    pq_file.write_bytes(b"PAR1" + b"\x00" * 124)
+
+    # Non-parquet archive (like .rar or .tmp) must NOT inflate raw_data_mb
+    rar_file = tmp_data_dir / "raw" / "source=polymarket.rar"
+    rar_file.write_bytes(b"Rar!" + b"\x01" * (2 * 1024 * 1024))
+
+    cfg = AppConfig(
+        region="disk-test",
+        data_dir=tmp_data_dir,
+        metadata_db_path=tmp_data_dir / "missing.sqlite",
+    )
+    m = collect_quality_metrics(cfg)
+    assert m["disk"]["parquet_file_count"] == 1
+    assert m["disk"]["raw_data_mb"] < 0.01
+    assert len(m["disk"]["partitions_detail"]) == 1
+    assert m["disk"]["partitions_detail"][0]["size_mb"] == m["disk"]["raw_data_mb"]
+
