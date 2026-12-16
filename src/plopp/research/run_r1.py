@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 import json
 import math
@@ -14,9 +15,9 @@ from plopp.research.fees import TimeVersionedFeeEngine
 from plopp.research.pit_reader import (
     DEFAULT_FREEZE_TS_NS,
     PointInTimeReader,
-    book_row_to_view,
     extract_pit_features_asof,
     find_asof_row,
+    load_study_bundle,
 )
 from plopp.research.registry import ExperimentRegistry, get_git_commit, stable_hash
 from plopp.research.risk import RiskConfig
@@ -25,14 +26,15 @@ from plopp.research.runner import (
     BuyFavoriteStrategy,
     ExperimentRunner,
     FairValueTakerStrategy,
+    GLMFairValueStrategy,
     RandomBaselineStrategy,
     fit_l2_logistic,
     logit,
     naive_phi_prob,
     purged_kfold_splits,
-    sigmoid,
 )
-from plopp.research.simulator import SimulationConfig
+from plopp.research.simulator import SimulationConfig, reconstruct_book_asof, run_replay_simulation
+from plopp.research.stats import stratify_amendment1_regimes, summarize_simulation
 from plopp.research.strategy import DecisionContext
 
 
@@ -45,10 +47,9 @@ def _build_feature_table(
     binance_trades: list[dict[str, Any]],
     fee_engine: TimeVersionedFeeEngine,
     decision_offset_s: float = 300.0,
+    poly_deltas_by_slug: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract strictly point-in-time feature rows for each included market window."""
-    import bisect
-
     spot_ts = [int(r["recv_ts_ns"]) for r in spot_rows]
     bt_ts = [int(r["recv_ts_ns"]) for r in binance_trades]
     rows: list[dict[str, Any]] = []
@@ -57,7 +58,7 @@ def _build_feature_table(
         slug = m["slug"]
         w_start = int(m["start_ts_ns"])
         w_end = int(m["end_ts_ns"])
-        dec_ts = w_end - int(decision_offset_s * 1e9)
+        dec_ts = w_end - int(decision_offset_s * 1_000_000_000)
 
         s_end_idx = bisect.bisect_right(spot_ts, dec_ts)
         if s_end_idx == 0:
@@ -70,10 +71,28 @@ def _build_feature_table(
 
         up_rows = poly_snaps_by_slug.get(slug, {}).get("Up", [])
         dn_rows = poly_snaps_by_slug.get(slug, {}).get("Down", [])
-        up_row = find_asof_row(up_rows, [int(r["recv_ts_ns"]) for r in up_rows], dec_ts)
-        dn_row = find_asof_row(dn_rows, [int(r["recv_ts_ns"]) for r in dn_rows], dec_ts)
-        up_view = book_row_to_view(up_row)
-        dn_view = book_row_to_view(dn_row)
+        up_ts = [int(r["recv_ts_ns"]) for r in up_rows]
+        dn_ts = [int(r["recv_ts_ns"]) for r in dn_rows]
+
+        s_deltas = (poly_deltas_by_slug or {}).get(slug, {})
+        up_d = s_deltas.get("Up", [])
+        dn_d = s_deltas.get("Down", [])
+
+        up_row = find_asof_row(up_rows, up_ts, dec_ts)
+        up_view = reconstruct_book_asof(
+            snaps=up_rows,
+            snap_ts=up_ts,
+            deltas=up_d,
+            delta_ts=[int(r["recv_ts_ns"]) for r in up_d],
+            target_ts_ns=dec_ts,
+        )
+        dn_view = reconstruct_book_asof(
+            snaps=dn_rows,
+            snap_ts=dn_ts,
+            deltas=dn_d,
+            delta_ts=[int(r["recv_ts_ns"]) for r in dn_d],
+            target_ts_ns=dec_ts,
+        )
         if not up_view.synced or not dn_view.synced or up_view.mid_price is None:
             continue
 
@@ -88,7 +107,7 @@ def _build_feature_table(
         if feats["spot_price"] is None:
             continue
 
-        utc_h = dt.datetime.fromtimestamp(dec_ts / 1e9, tz=dt.timezone.utc).hour
+        utc_h = dt.datetime.fromtimestamp(dec_ts // 1_000_000_000, tz=dt.timezone.utc).hour
         ctx = DecisionContext(
             decision_ts_ns=dec_ts,
             market_slug=slug,
@@ -136,38 +155,123 @@ def _build_feature_table(
     return rows
 
 
-def _purged_oos_glm_probs(
-    feat_rows: list[dict[str, Any]],
+def run_purged_glm_oos(
+    *,
+    hypothesis_id: str,
     feature_cols: list[str],
+    feat_rows: list[dict[str, Any]],
+    markets_by_slug: dict[str, dict[str, Any]],
+    registry: ExperimentRegistry,
+    spot_rows: list[dict[str, Any]],
+    poly_snaps_by_slug: dict[str, dict[str, list[dict[str, Any]]]],
+    poly_deltas_by_slug: dict[str, dict[str, list[dict[str, Any]]]],
+    poly_trades_by_slug: dict[str, list[dict[str, Any]]],
+    binance_trades: list[dict[str, Any]],
+    fee_engine: TimeVersionedFeeEngine,
+    risk_config: RiskConfig,
+    sim_config: SimulationConfig,
+    n_markets_total: int,
+    n_markets_excluded: int,
+    data_window_hash: str,
     l2: float = 2.0,
-) -> dict[str, float]:
-    """Produce strictly out-of-sample purged k-fold calibrated probabilities on discovery."""
+) -> dict[str, Any]:
+    """Train L2 logistic weights per purged CV train fold and run live-parity strategy on OOS folds."""
+    registry.require_registered(hypothesis_id)
+    trial_num = registry.increment_trial_counter()
+    git_commit = get_git_commit()
+    cfg_hash = stable_hash(
+        {
+            "strategy": f"{hypothesis_id}_glm",
+            "feature_cols": feature_cols,
+            "l2": l2,
+            "risk": risk_config.model_dump(),
+            "sim": {
+                "offset": sim_config.decision_offset_from_end_s,
+                "latency_ms": sim_config.latency_ms,
+                "fee_mult": sim_config.fee_multiplier,
+                "slip_mult": sim_config.slippage_multiplier,
+                "seed": sim_config.seed,
+            },
+        }
+    )
+    exp_id = f"{hypothesis_id}-t{trial_num:04d}-{cfg_hash[:6]}"
+
     n = len(feat_rows)
-    if n < 6:
-        return {r["slug"]: r["mkt_p"] for r in feat_rows}
-    X = np.array([[1.0, *[float(r[c]) for c in feature_cols]] for r in feat_rows], dtype=float)
-    y = np.array([int(r["y"]) for r in feat_rows], dtype=float)
-    preds = np.full(n, np.nan, dtype=float)
+    oos_decisions: list[dict[str, Any]] = []
+    f_probs: list[float] = []
+    m_probs: list[float] = []
+    y_list: list[int] = []
 
-    for train_idx, test_idx in purged_kfold_splits(n, k=5, embargo=1):
-        # Standardize non-intercept features strictly on train fold
-        mu = np.mean(X[train_idx, 1:], axis=0)
-        sd = np.std(X[train_idx, 1:], axis=0)
-        sd[sd < 1e-8] = 1.0
-        X_tr = X[train_idx].copy()
-        X_te = X[test_idx].copy()
-        X_tr[:, 1:] = (X_tr[:, 1:] - mu) / sd
-        X_te[:, 1:] = (X_te[:, 1:] - mu) / sd
+    if n >= 6:
+        X = np.array([[1.0, *[float(r[c]) for c in feature_cols]] for r in feat_rows], dtype=float)
+        y = np.array([int(r["y"]) for r in feat_rows], dtype=float)
 
-        w = fit_l2_logistic(X_tr, y[train_idx], l2=l2)
-        z_te = np.clip(X_te @ w, -12.0, 12.0)
-        preds[test_idx] = 1.0 / (1.0 + np.exp(-z_te))
+        for train_idx, test_idx in purged_kfold_splits(n, k=5, embargo=1):
+            mu = np.mean(X[train_idx, 1:], axis=0)
+            sd = np.std(X[train_idx, 1:], axis=0)
+            sd[sd < 1e-8] = 1.0
+            X_tr = X[train_idx].copy()
+            X_tr[:, 1:] = (X_tr[:, 1:] - mu) / sd
+            w = fit_l2_logistic(X_tr, y[train_idx], l2=l2)
 
-    out: dict[str, float] = {}
-    for i, r in enumerate(feat_rows):
-        p = preds[i]
-        out[r["slug"]] = float(r["mkt_p"]) if np.isnan(p) else max(0.02, min(0.98, float(p)))
-    return out
+            strat = GLMFairValueStrategy(
+                name=f"{hypothesis_id}_glm",
+                feature_cols=feature_cols,
+                mu=mu.tolist(),
+                sd=sd.tolist(),
+                weights=w.tolist(),
+            )
+            test_markets = [
+                markets_by_slug[feat_rows[i]["slug"]]
+                for i in test_idx
+                if feat_rows[i]["slug"] in markets_by_slug
+            ]
+            sim_fold = run_replay_simulation(
+                strategy=strat,
+                markets=test_markets,
+                spot_rows=spot_rows,
+                poly_snaps_by_slug=poly_snaps_by_slug,
+                poly_deltas_by_slug=poly_deltas_by_slug,
+                poly_trades_by_slug=poly_trades_by_slug,
+                binance_trades=binance_trades,
+                fee_engine=fee_engine,
+                risk_config=risk_config,
+                sim_config=sim_config,
+                git_commit=git_commit,
+                config_hash=cfg_hash,
+            )
+            oos_decisions.extend(sim_fold["decisions"])
+
+            X_te = X[test_idx].copy()
+            X_te[:, 1:] = (X_te[:, 1:] - mu) / sd
+            p_te = 1.0 / (1.0 + np.exp(-np.clip(X_te @ w, -12.0, 12.0)))
+            for j, i in enumerate(test_idx):
+                f_probs.append(max(0.02, min(0.98, float(p_te[j]))))
+                m_probs.append(float(feat_rows[i]["mkt_p"]))
+                y_list.append(int(feat_rows[i]["y"]))
+
+    metrics = summarize_simulation(
+        decisions=oos_decisions,
+        forecast_probs=f_probs,
+        market_probs=m_probs,
+        outcomes_y=y_list,
+        n_markets_total=n_markets_total,
+        n_markets_excluded=n_markets_excluded,
+        global_trials=trial_num,
+        bankroll_usd=risk_config.bankroll_usd,
+    )
+    registry.record_experiment(
+        experiment_id=exp_id,
+        hypothesis_id=hypothesis_id,
+        trial_number=trial_num,
+        git_commit=git_commit,
+        config_hash=cfg_hash,
+        data_window_hash=data_window_hash,
+        status="completed",
+        metrics=metrics,
+    )
+    registry.record_decisions(exp_id, oos_decisions)
+    return {"experiment_id": exp_id, "trial_number": trial_num, "metrics": metrics, "decisions": oos_decisions}
 
 
 def run_r1_study() -> dict[str, Any]:
@@ -180,37 +284,26 @@ def run_r1_study() -> dict[str, Any]:
         freeze_ts_ns=DEFAULT_FREEZE_TS_NS,
     )
     fee_engine = TimeVersionedFeeEngine.from_sqlite(Path("data/metadata.sqlite"))
+    bundle = load_study_bundle(
+        reader,
+        end_ts_ns=DEFAULT_FREEZE_TS_NS,
+        caller="run_r1",
+        trade_intervals_offsets_s=((335.0, 295.0),),
+    )
+    meta = bundle["meta"]
+    spot_rows = bundle["spot_rows"]
+    bt_rows = bundle["bt_rows"]
+    poly_snaps_by_slug = bundle["poly_snaps_by_slug"]
+    poly_deltas_by_slug = bundle["poly_deltas_by_slug"]
+    poly_trades_by_slug = bundle["poly_trades_by_slug"]
 
-    meta = reader.load_metadata(end_ts_ns=DEFAULT_FREEZE_TS_NS, caller="run_r1")
-    df_spot = reader.load_table(source="binance", table="binance_book_snapshots", end_ts_ns=DEFAULT_FREEZE_TS_NS, caller="run_r1")
-    df_poly_snaps = reader.load_table(source="polymarket", table="polymarket_book_snapshots", end_ts_ns=DEFAULT_FREEZE_TS_NS, caller="run_r1")
-    df_poly_trades = reader.load_table(source="polymarket", table="polymarket_trades", end_ts_ns=DEFAULT_FREEZE_TS_NS, caller="run_r1")
-    df_bin_trades = reader.load_table(source="binance", table="binance_trades", end_ts_ns=DEFAULT_FREEZE_TS_NS, caller="run_r1")
-
-    spot_rows = df_spot.to_dicts() if df_spot.height else []
-    bt_rows = df_bin_trades.to_dicts() if df_bin_trades.height else []
-
-    poly_snaps_by_slug: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    books_flat_by_slug: dict[str, list[dict[str, Any]]] = {}
-    if df_poly_snaps.height:
-        for r in df_poly_snaps.to_dicts():
-            slug = r["market_slug"]
-            outc = r["outcome"]
-            poly_snaps_by_slug.setdefault(slug, {}).setdefault(outc, []).append(r)
-            if outc == "Up":
-                books_flat_by_slug.setdefault(slug, []).append(r)
-
-    poly_trades_by_slug: dict[str, list[dict[str, Any]]] = {}
-    if df_poly_trades.height:
-        for r in df_poly_trades.to_dicts():
-            poly_trades_by_slug.setdefault(r["market_slug"], []).append(r)
-
-    # Mechanical Amendment 1 exclusions
+    # Mechanical Amendment 1 exclusions (checking BOTH Up & Down books)
     excl = reader.evaluate_exclusions(
         markets=meta["markets"],
         gaps=meta["gaps"],
         clock_drifts=meta["clock_drift"],
-        books_by_slug=books_flat_by_slug,
+        books_by_slug=bundle["up_books_by_slug"],
+        down_books_by_slug=bundle["down_books_by_slug"],
         decision_offset_from_end_s=300.0,
     )
     included = excl.included_markets
@@ -230,8 +323,10 @@ def run_r1_study() -> dict[str, Any]:
         binance_trades=bt_rows,
         fee_engine=fee_engine,
         decision_offset_s=300.0,
+        poly_deltas_by_slug=poly_deltas_by_slug,
     )
     mkt_probs = {r["slug"]: r["mkt_p"] for r in feat_rows}
+    markets_by_slug = {m["slug"]: m for m in included}
     data_hash = stable_hash([m["slug"] for m in included])
 
     # Register ALL hypotheses BEFORE running any experiment
@@ -268,6 +363,7 @@ def run_r1_study() -> dict[str, Any]:
             n_markets_excluded=n_excluded,
             spot_rows=spot_rows,
             poly_snaps_by_slug=poly_snaps_by_slug,
+            poly_deltas_by_slug=poly_deltas_by_slug,
             poly_trades_by_slug=poly_trades_by_slug,
             binance_trades=bt_rows,
             fee_engine=fee_engine,
@@ -280,17 +376,22 @@ def run_r1_study() -> dict[str, Any]:
         results[hid] = out["metrics"]
         return out
 
-    # 1. Baselines
+    # 1. Baselines (BASE-FAV expresses implied P(Up) aligned with Up resolution)
     _run("BASE-50", Always50Strategy(), {r["slug"]: 0.5 for r in feat_rows})
     _run("BASE-RAND", RandomBaselineStrategy(seed=42), {r["slug"]: 0.5 for r in feat_rows})
     _run("BASE-MKT", Always50Strategy(), mkt_probs)
-    _run("BASE-FAV", BuyFavoriteStrategy(), {r["slug"]: max(r["mkt_p"], 1.0 - r["mkt_p"]) for r in feat_rows})
+    fav_probs_up = {
+        r["slug"]: (min(0.98, r["mkt_p"] + 0.04) if r["mkt_p"] >= 0.5 else max(0.02, r["mkt_p"] - 0.04))
+        for r in feat_rows
+    }
+    _run("BASE-FAV", BuyFavoriteStrategy(), fav_probs_up)
 
-    # 2. R1-0 Frozen Naive Phi
+    # 2. R1-0 Frozen Naive Phi computed inside Strategy.on_decision(ctx)
     phi_probs = {r["slug"]: r["p_phi"] for r in feat_rows}
-    _run("R1-0", FairValueTakerStrategy(name="R1-0_naive_phi", oos_probs_by_slug=phi_probs), phi_probs)
+    r1_0_out = _run("R1-0", FairValueTakerStrategy(name="R1-0_naive_phi", twap_correction=False), phi_probs)
+    regime_slices_r1_0 = stratify_amendment1_regimes(r1_0_out["decisions"])
 
-    # 3. R1-1 .. R1-6 One-at-a-time GLM additions on top of logit(market_price)
+    # 3. R1-1 .. R1-6 One-at-a-time GLM additions running strictly via GLMFairValueStrategy.on_decision(ctx)
     ablation_cols = {
         "R1-1": ["logit_mkt", "logit_phi_twap"],
         "R1-2": ["logit_mkt", "logit_phi", "ob_imbalance"],
@@ -299,13 +400,29 @@ def run_r1_study() -> dict[str, Any]:
         "R1-5": ["logit_mkt", "logit_phi", "vol_ratio"],
         "R1-6": ["logit_mkt", "logit_phi", "hour_sin", "hour_cos"],
     }
-    oos_maps: dict[str, dict[str, float]] = {"R1-0": phi_probs}
     for hid, cols in ablation_cols.items():
-        oos_p = _purged_oos_glm_probs(feat_rows, cols, l2=2.0)
-        oos_maps[hid] = oos_p
-        _run(hid, FairValueTakerStrategy(name=f"{hid}_glm", oos_probs_by_slug=oos_p), oos_p)
+        glm_out = run_purged_glm_oos(
+            hypothesis_id=hid,
+            feature_cols=cols,
+            feat_rows=feat_rows,
+            markets_by_slug=markets_by_slug,
+            registry=registry,
+            spot_rows=spot_rows,
+            poly_snaps_by_slug=poly_snaps_by_slug,
+            poly_deltas_by_slug=poly_deltas_by_slug,
+            poly_trades_by_slug=poly_trades_by_slug,
+            binance_trades=bt_rows,
+            fee_engine=fee_engine,
+            risk_config=risk_cfg,
+            sim_config=base_sim,
+            n_markets_total=n_total,
+            n_markets_excluded=n_excluded,
+            data_window_hash=data_hash,
+            l2=2.0,
+        )
+        results[hid] = glm_out["metrics"]
 
-    # 4. Sensitivity Grid on primary R1-0 (and best R1 variant)
+    # 4. Sensitivity Grid on primary R1-0
     grid_cases = [
         ("base_p50", SimulationConfig(latency_ms=rtt_p50, fee_multiplier=1.0, slippage_multiplier=1.0)),
         ("fee_minus_50pct", SimulationConfig(latency_ms=rtt_p50, fee_multiplier=0.5, slippage_multiplier=1.0)),
@@ -319,12 +436,13 @@ def run_r1_study() -> dict[str, Any]:
     for label, scfg in grid_cases:
         out = runner.run_experiment(
             hypothesis_id="R1-0",
-            strategy=FairValueTakerStrategy(name=f"R1-0_{label}", oos_probs_by_slug=phi_probs),
+            strategy=FairValueTakerStrategy(name=f"R1-0_{label}", twap_correction=False),
             markets=included,
             n_markets_total=n_total,
             n_markets_excluded=n_excluded,
             spot_rows=spot_rows,
             poly_snaps_by_slug=poly_snaps_by_slug,
+            poly_deltas_by_slug=poly_deltas_by_slug,
             poly_trades_by_slug=poly_trades_by_slug,
             binance_trades=bt_rows,
             fee_engine=fee_engine,
@@ -341,6 +459,7 @@ def run_r1_study() -> dict[str, Any]:
             "ci_high": out["metrics"]["ci_high"],
             "total_pnl_usd": out["metrics"]["total_pnl_usd"],
             "fees_usd": out["metrics"]["fees_usd"],
+            "latency_cost_usd": out["metrics"]["latency_cost_usd"],
         }
 
     summary = {
@@ -355,6 +474,7 @@ def run_r1_study() -> dict[str, Any]:
         "rtt_p95_ms": round(rtt_p95, 2),
         "global_trials": registry.get_trial_count(),
         "results": results,
+        "regime_slices_R1_0": regime_slices_r1_0,
         "sensitivity_R1_0": sensitivity,
     }
     Path("research_out/r1_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

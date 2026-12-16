@@ -103,7 +103,11 @@ class RandomBaselineStrategy(Strategy):
     version = "1.0"
 
     def __init__(self, seed: int = 42) -> None:
+        self._seed = seed
         self._rng = random.Random(seed)
+
+    def params_dict(self) -> dict[str, Any]:
+        return {"seed": self._seed}
 
     def on_decision(self, ctx: DecisionContext) -> OrderIntent | None:
         outcome = "Up" if self._rng.random() < 0.5 else "Down"
@@ -168,6 +172,9 @@ class FairValueTakerStrategy(Strategy):
         self._twap = twap_correction
         self._min_edge = min_edge
 
+    def params_dict(self) -> dict[str, Any]:
+        return {"twap_correction": self._twap, "min_edge": self._min_edge}
+
     def predict_up_prob(self, ctx: DecisionContext) -> float:
         if self._oos_probs is not None and ctx.market_slug in self._oos_probs:
             return float(self._oos_probs[ctx.market_slug])
@@ -215,6 +222,67 @@ class FairValueTakerStrategy(Strategy):
         return None
 
 
+def extract_glm_feature_value(ctx: DecisionContext, col: str) -> float:
+    """Compute a single GLM feature identically in replay, paper, and live from DecisionContext."""
+    up_mid = float(ctx.up_book.mid_price or 0.5)
+    if col == "logit_mkt":
+        return logit(up_mid)
+    if col == "logit_phi":
+        return logit(naive_phi_prob(ctx, twap_correction=False))
+    if col == "logit_phi_twap":
+        return logit(naive_phi_prob(ctx, twap_correction=True))
+    if col == "ob_imbalance":
+        return float(ctx.features.get("ob_imbalance", 0.0))
+    if col == "trade_flow_imb":
+        return float(ctx.features.get("trade_flow_imb", 0.0))
+    if col == "ret_5s_bps":
+        return float(ctx.features.get("ret_5s", 0.0)) * 10000.0
+    if col == "vol_ratio":
+        return float(ctx.features.get("vol_ratio", 1.0)) - 1.0
+    if col == "hour_sin":
+        return float(ctx.features.get("hour_sin", 0.0))
+    if col == "hour_cos":
+        return float(ctx.features.get("hour_cos", 1.0))
+    return float(ctx.features.get(col, 0.0))
+
+
+class GLMFairValueStrategy(FairValueTakerStrategy):
+    """Parametric logistic GLM running strictly inside Strategy.on_decision(ctx) across all envs."""
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        feature_cols: list[str],
+        mu: list[float],
+        sd: list[float],
+        weights: list[float],
+        version: str = "1.0",
+        min_edge: float = 0.015,
+    ) -> None:
+        super().__init__(name=name, version=version, twap_correction=False, min_edge=min_edge)
+        self._cols = list(feature_cols)
+        self._mu = [float(x) for x in mu]
+        self._sd = [float(x) if abs(x) >= 1e-8 else 1.0 for x in sd]
+        self._weights = [float(x) for x in weights]
+
+    def params_dict(self) -> dict[str, Any]:
+        return {
+            "feature_cols": self._cols,
+            "weights": [round(w, 6) for w in self._weights],
+            "min_edge": self._min_edge,
+        }
+
+    def predict_up_prob(self, ctx: DecisionContext) -> float:
+        z = self._weights[0]
+        for idx, col in enumerate(self._cols):
+            val = extract_glm_feature_value(ctx, col)
+            std_val = (val - self._mu[idx]) / self._sd[idx]
+            z += self._weights[idx + 1] * std_val
+        p = sigmoid(max(-12.0, min(12.0, z)))
+        return max(0.02, min(0.98, p))
+
+
 class ExperimentRunner:
     """Config-driven experiment runner enforcing registration and compute-budget caps."""
 
@@ -246,6 +314,7 @@ class ExperimentRunner:
         forecast_probs_by_slug: dict[str, float],
         market_probs_by_slug: dict[str, float],
         data_window_hash: str,
+        poly_deltas_by_slug: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
     ) -> dict[str, Any]:
         # Hard enforcement: refuse unregistered hypotheses!
         self.registry.require_registered(hypothesis_id)
@@ -262,6 +331,7 @@ class ExperimentRunner:
             {
                 "strategy": strategy.name,
                 "version": strategy.version,
+                "params": strategy.params_dict(),
                 "risk": risk_config.model_dump(),
                 "sim": {
                     "offset": sim_config.decision_offset_from_end_s,
@@ -279,6 +349,7 @@ class ExperimentRunner:
             markets=markets,
             spot_rows=spot_rows,
             poly_snaps_by_slug=poly_snaps_by_slug,
+            poly_deltas_by_slug=poly_deltas_by_slug,
             poly_trades_by_slug=poly_trades_by_slug,
             binance_trades=binance_trades,
             fee_engine=fee_engine,

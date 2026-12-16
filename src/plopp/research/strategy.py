@@ -86,6 +86,10 @@ class Strategy(ABC):
     name: str = "base"
     version: str = "0.1"
 
+    def params_dict(self) -> dict[str, Any]:
+        """Return hyper-parameters/weights for reproducibility hashing in ExperimentRunner."""
+        return {}
+
     @abstractmethod
     def on_decision(self, ctx: DecisionContext) -> OrderIntent | None:
         """Return an OrderIntent or None (skip) given strictly point-in-time DecisionContext."""

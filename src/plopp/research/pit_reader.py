@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import polars as pl
 
 from plopp.research.registry import ExperimentRegistry
@@ -74,6 +75,7 @@ def extract_pit_features_asof(
     poly_up_books: list[dict[str, Any]],
     poly_trades: list[dict[str, Any]],
     binance_trades: list[dict[str, Any]],
+    ewma_alpha: float = 0.06,
 ) -> dict[str, Any]:
     """Pure point-in-time feature extraction using STRICTLY rows with recv_ts_ns <= decision_ts_ns.
 
@@ -94,21 +96,23 @@ def extract_pit_features_asof(
     spot_price = float(valid_spots[-1]["mid_price"]) if valid_spots else None
     spot_ts = int(valid_spots[-1]["recv_ts_ns"]) if valid_spots else 0
 
-    # Realized vol per sqrt(sec) from log returns over prior spot snapshots
+    # Realized vol per sqrt(sec) via EWMA (exponentially weighted squared log returns per sqrt(dt))
+    spot_window = valid_spots[-60:]
     log_rets: list[float] = []
-    dt_secs: list[float] = []
-    for a, b in zip(valid_spots[-60:], valid_spots[-59:]):
+    for a, b in zip(spot_window, spot_window[1:]):
         pa, pb = a.get("mid_price"), b.get("mid_price")
         dt_s = (int(b["recv_ts_ns"]) - int(a["recv_ts_ns"])) / 1e9
         if pa and pb and pa > 0 and pb > 0 and dt_s > 0.1:
             import math
             log_rets.append(math.log(pb / pa) / math.sqrt(dt_s))
-            dt_secs.append(dt_s)
 
     if len(log_rets) >= 3:
-        mean_r = sum(log_rets) / len(log_rets)
-        var_r = sum((x - mean_r) ** 2 for x in log_rets) / max(1, len(log_rets) - 1)
-        vol_per_sqrt_s = max(1e-6, var_r ** 0.5)
+        decay = 1.0 - max(0.001, min(0.5, ewma_alpha))
+        n_r = len(log_rets)
+        weights = [decay ** (n_r - 1 - i) for i in range(n_r)]
+        w_sum = sum(weights)
+        var_ewma = sum(w * (r * r) for w, r in zip(weights, log_rets)) / max(1e-12, w_sum)
+        vol_per_sqrt_s = max(1e-6, var_ewma ** 0.5)
     else:
         vol_per_sqrt_s = 0.00025  # ~0.025% / sqrt(s) (~1.5% / hour) fallback
 
@@ -531,6 +535,110 @@ def book_row_to_view(row: dict[str, Any] | None) -> OrderBookView:
         recv_ts_ns=int(row["recv_ts_ns"]),
         synced=synced,
     )
+
+
+def slice_trades_for_windows(
+    df_trades: pl.DataFrame,
+    intervals_ns: list[tuple[int, int]],
+) -> list[dict[str, Any]]:
+    """Extract only Binance trades falling inside [lo, hi] decision lookback intervals via NumPy searchsorted.
+
+    Avoids calling df.to_dicts() across millions of background ticks (~99% Python heap reduction).
+    """
+    if df_trades.height == 0 or not intervals_ns:
+        return []
+    cols = [c for c in ("recv_ts_ns", "quantity", "is_buyer_maker") if c in df_trades.columns]
+    df_sel = df_trades.select(cols).sort("recv_ts_ns")
+    ts_np = df_sel["recv_ts_ns"].to_numpy()
+    qty_np = df_sel["quantity"].to_numpy()
+    ibm_np = df_sel["is_buyer_maker"].to_numpy()
+
+    # Merge overlapping intervals cleanly
+    ordered = sorted(intervals_ns)
+    merged: list[tuple[int, int]] = []
+    for lo, hi in ordered:
+        if not merged or lo > merged[-1][1]:
+            merged.append((lo, hi))
+        else:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+
+    rows: list[dict[str, Any]] = []
+    for lo, hi in merged:
+        i0 = int(np.searchsorted(ts_np, lo, side="left"))
+        i1 = int(np.searchsorted(ts_np, hi, side="right"))
+        for idx in range(i0, i1):
+            rows.append(
+                {
+                    "recv_ts_ns": int(ts_np[idx]),
+                    "quantity": float(qty_np[idx]),
+                    "is_buyer_maker": bool(ibm_np[idx]),
+                }
+            )
+    return rows
+
+
+def load_study_bundle(
+    reader: PointInTimeReader,
+    *,
+    end_ts_ns: int = DEFAULT_FREEZE_TS_NS,
+    caller: str = "research",
+    trade_intervals_offsets_s: tuple[tuple[float, float], ...] = ((335.0, 295.0),),
+) -> dict[str, Any]:
+    """Shared vectorized loader for R1/R2 studies (includes book_deltas, avoids full trades to_dicts)."""
+    meta = reader.load_metadata(end_ts_ns=end_ts_ns, caller=caller)
+    df_spot = reader.load_table(source="binance", table="binance_book_snapshots", end_ts_ns=end_ts_ns, caller=caller)
+    df_poly_snaps = reader.load_table(source="polymarket", table="polymarket_book_snapshots", end_ts_ns=end_ts_ns, caller=caller)
+    df_poly_deltas = reader.load_table(source="polymarket", table="polymarket_book_deltas", end_ts_ns=end_ts_ns, caller=caller)
+    df_poly_trades = reader.load_table(source="polymarket", table="polymarket_trades", end_ts_ns=end_ts_ns, caller=caller)
+    df_bin_trades = reader.load_table(source="binance", table="binance_trades", end_ts_ns=end_ts_ns, caller=caller)
+
+    spot_rows = (
+        df_spot.select([c for c in ("recv_ts_ns", "mid_price", "best_bid", "best_ask") if c in df_spot.columns]).to_dicts()
+        if df_spot.height
+        else []
+    )
+
+    intervals: list[tuple[int, int]] = []
+    for m in meta["markets"]:
+        w_end = int(m["end_ts_ns"])
+        for lo_off_s, hi_off_s in trade_intervals_offsets_s:
+            intervals.append((w_end - int(lo_off_s * 1_000_000_000), w_end - int(hi_off_s * 1_000_000_000)))
+    bt_rows = slice_trades_for_windows(df_bin_trades, intervals)
+
+    poly_snaps_by_slug: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    up_books_by_slug: dict[str, list[dict[str, Any]]] = {}
+    down_books_by_slug: dict[str, list[dict[str, Any]]] = {}
+    if df_poly_snaps.height:
+        for r in df_poly_snaps.to_dicts():
+            slug = r["market_slug"]
+            outc = r["outcome"]
+            poly_snaps_by_slug.setdefault(slug, {}).setdefault(outc, []).append(r)
+            if outc == "Up":
+                up_books_by_slug.setdefault(slug, []).append(r)
+            elif outc == "Down":
+                down_books_by_slug.setdefault(slug, []).append(r)
+
+    poly_deltas_by_slug: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    if df_poly_deltas.height:
+        d_cols = [c for c in ("recv_ts_ns", "exchange_ts_ms", "market_slug", "outcome", "side", "price", "size") if c in df_poly_deltas.columns]
+        for r in df_poly_deltas.select(d_cols).to_dicts():
+            poly_deltas_by_slug.setdefault(r["market_slug"], {}).setdefault(r["outcome"], []).append(r)
+
+    poly_trades_by_slug: dict[str, list[dict[str, Any]]] = {}
+    if df_poly_trades.height:
+        for r in df_poly_trades.to_dicts():
+            poly_trades_by_slug.setdefault(r["market_slug"], []).append(r)
+
+    return {
+        "meta": meta,
+        "spot_rows": spot_rows,
+        "bt_rows": bt_rows,
+        "poly_snaps_by_slug": poly_snaps_by_slug,
+        "poly_deltas_by_slug": poly_deltas_by_slug,
+        "up_books_by_slug": up_books_by_slug,
+        "down_books_by_slug": down_books_by_slug,
+        "poly_trades_by_slug": poly_trades_by_slug,
+    }
 
 
 def find_asof_row(rows: list[dict[str, Any]], ts_list: list[int], target_ts_ns: int) -> dict[str, Any] | None:

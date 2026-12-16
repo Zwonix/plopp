@@ -935,5 +935,108 @@ def test_h6_risk_manager_sell_edge_kelly_hard_cap_and_binding_max_bet():
     assert mgr.evaluate_and_size(bad_sell, ctx, PortfolioState(1000.0, 1000.0)).reason == "min_net_edge_not_met"
 
 
+def test_o1_vectorized_slicer_ewma_glm_parity_and_amendment1_slices(tmp_path):
+    """Verify NumPy window slicer, EWMA vol recency weighting, GLMFairValueStrategy cfg_hash & parity, and Amendment 1 slices."""
+    import polars as pl
+    from plopp.research.pit_reader import slice_trades_for_windows
+    from plopp.research.runner import GLMFairValueStrategy
+    from plopp.research.stats import stratify_amendment1_regimes
+
+    # 1. slice_trades_for_windows selects only overlapping window rows accurately
+    df_bt = pl.DataFrame(
+        {
+            "recv_ts_ns": [100, 200, 300, 400, 500, 600],
+            "quantity": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "is_buyer_maker": [False, True, False, True, False, True],
+        }
+    )
+    sliced = slice_trades_for_windows(df_bt, [(180, 310), (250, 350), (590, 610)])
+    assert [r["recv_ts_ns"] for r in sliced] == [200, 300, 600]
+
+    # 2. EWMA vol gives greater weight to recent shock than equal-weight historical calm
+    t_dec = 1_000_000_000_000
+    spots_calm = [
+        {"recv_ts_ns": t_dec - (40 - i) * 5_000_000_000, "mid_price": 90000.0 + (i % 2) * 1.0}
+        for i in range(30)
+    ]
+    # Sudden jump right before decision time
+    spots_shock = spots_calm + [
+        {"recv_ts_ns": t_dec - 5_000_000_000, "mid_price": 90000.0},
+        {"recv_ts_ns": t_dec - 1_000_000_000, "mid_price": 90900.0},
+    ]
+    f_calm = extract_pit_features_asof(
+        decision_ts_ns=t_dec, spot_rows=spots_calm, poly_up_books=[], poly_trades=[], binance_trades=[]
+    )
+    f_shock = extract_pit_features_asof(
+        decision_ts_ns=t_dec, spot_rows=spots_shock, poly_up_books=[], poly_trades=[], binance_trades=[]
+    )
+    assert f_shock["vol_per_sqrt_s"] > f_calm["vol_per_sqrt_s"] * 2.0
+
+    # 3. GLMFairValueStrategy executes purely from ctx and produces distinct cfg_hash on weight changes
+    s1 = GLMFairValueStrategy(name="R1-2_glm", feature_cols=["logit_mkt", "ob_imbalance"], mu=[0.0, 0.0], sd=[1.0, 1.0], weights=[0.1, 1.0, 0.5])
+    s2 = GLMFairValueStrategy(name="R1-2_glm", feature_cols=["logit_mkt", "ob_imbalance"], mu=[0.0, 0.0], sd=[1.0, 1.0], weights=[0.1, 1.0, 1.2])
+    assert s1.params_dict() != s2.params_dict()
+
+    reg = ExperimentRegistry(tmp_path / "reg.sqlite")
+    reg.register_hypothesis(hypothesis_id="H-GLM", title="GLM", module="R1", description="glm")
+    runner = ExperimentRunner(registry=reg, max_trials_per_run=5)
+    o1 = runner.run_experiment(
+        hypothesis_id="H-GLM",
+        strategy=s1,
+        markets=[],
+        n_markets_total=0,
+        n_markets_excluded=0,
+        spot_rows=[],
+        poly_snaps_by_slug={},
+        poly_trades_by_slug={},
+        binance_trades=[],
+        fee_engine=TimeVersionedFeeEngine([]),
+        risk_config=RiskConfig(),
+        sim_config=SimulationConfig(),
+        forecast_probs_by_slug={},
+        market_probs_by_slug={},
+        data_window_hash="x",
+    )
+    o2 = runner.run_experiment(
+        hypothesis_id="H-GLM",
+        strategy=s2,
+        markets=[],
+        n_markets_total=0,
+        n_markets_excluded=0,
+        spot_rows=[],
+        poly_snaps_by_slug={},
+        poly_trades_by_slug={},
+        binance_trades=[],
+        fee_engine=TimeVersionedFeeEngine([]),
+        risk_config=RiskConfig(),
+        sim_config=SimulationConfig(),
+        forecast_probs_by_slug={},
+        market_probs_by_slug={},
+        data_window_hash="x",
+    )
+    assert o1["experiment_id"].split("-")[-1] != o2["experiment_id"].split("-")[-1]
+    reg.close()
+
+    # 4. Amendment 1 holiday + vol terciles stratification
+    import datetime as dt
+
+    def _ns(y, m, d):
+        return int(dt.datetime(y, m, d, 12, 0, tzinfo=dt.timezone.utc).timestamp()) * 1_000_000_000
+
+    decs = [
+        {"decision": "TRADE", "filled_usd": 10.0, "pnl_usd": 5.0, "decision_ts_ns": _ns(2026, 12, 20), "realized_vol": 0.0001},
+        {"decision": "TRADE", "filled_usd": 10.0, "pnl_usd": -10.0, "decision_ts_ns": _ns(2026, 12, 25), "realized_vol": 0.0002},
+        {"decision": "TRADE", "filled_usd": 10.0, "pnl_usd": 5.0, "decision_ts_ns": _ns(2026, 12, 29), "realized_vol": 0.0005},
+    ]
+    slices = stratify_amendment1_regimes(decs)
+    assert slices["overall"]["n_trades"] == 3
+    assert slices["overall"]["net_roi"] == pytest.approx(0.0, abs=1e-6)
+    assert slices["non_holiday"]["n_trades"] == 2
+    assert slices["non_holiday"]["net_roi"] == pytest.approx(0.5, abs=1e-6)
+    assert slices["vol_terciles"]["low_vol"]["n_trades"] == 1
+    assert slices["vol_terciles"]["high_vol"]["n_trades"] == 1
+
+
+
 
 

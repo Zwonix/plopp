@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import itertools
 import math
 from typing import Any
@@ -533,4 +534,47 @@ def summarize_simulation(
         "global_trials": global_trials,
         "block_rois": block_signs,
         "block_stable": stable_sign,
+    }
+
+
+_HOLIDAY_MONTH_DAYS = {(12, 24), (12, 25), (12, 26), (12, 31), (1, 1), (1, 2)}
+
+
+def stratify_amendment1_regimes(decisions: list[dict[str, Any]]) -> dict[str, Any]:
+    """Slice executed trades by Amendment 1 §3: overall, non-holiday UTC, and realized vol terciles."""
+    trades = [d for d in decisions if d.get("decision") == "TRADE" and float(d.get("filled_usd") or 0.0) > 0.0]
+
+    def _agg(sub: list[dict[str, Any]]) -> dict[str, Any]:
+        n = len(sub)
+        tot_s = sum(float(d["filled_usd"]) for d in sub)
+        tot_p = sum(float(d["pnl_usd"]) for d in sub)
+        return {
+            "n_trades": n,
+            "turnover_usd": round(tot_s, 2),
+            "total_pnl_usd": round(tot_p, 2),
+            "net_roi": round(tot_p / tot_s, 5) if tot_s > 0.0 else 0.0,
+        }
+
+    non_holiday: list[dict[str, Any]] = []
+    for d in trades:
+        ts_ns = d.get("decision_ts_ns")
+        if ts_ns is not None:
+            dt_utc = dt.datetime.fromtimestamp(int(ts_ns) // 1_000_000_000, tz=dt.timezone.utc)
+            if (dt_utc.month, dt_utc.day) not in _HOLIDAY_MONTH_DAYS:
+                non_holiday.append(d)
+
+    vols = [float(d["realized_vol"]) for d in trades if d.get("realized_vol") is not None]
+    terciles: dict[str, Any] = {}
+    if len(vols) >= 3:
+        q33, q67 = np.percentile(vols, [33.333, 66.667])
+        terciles["low_vol"] = _agg([d for d in trades if d.get("realized_vol") is not None and float(d["realized_vol"]) <= q33])
+        terciles["mid_vol"] = _agg([d for d in trades if d.get("realized_vol") is not None and q33 < float(d["realized_vol"]) <= q67])
+        terciles["high_vol"] = _agg([d for d in trades if d.get("realized_vol") is not None and float(d["realized_vol"]) > q67])
+    else:
+        terciles = {"low_vol": _agg([]), "mid_vol": _agg([]), "high_vol": _agg([])}
+
+    return {
+        "overall": _agg(trades),
+        "non_holiday": _agg(non_holiday),
+        "vol_terciles": terciles,
     }

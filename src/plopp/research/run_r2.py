@@ -18,6 +18,7 @@ from plopp.research.pit_reader import (
     book_row_to_view,
     extract_pit_features_asof,
     find_asof_row,
+    load_study_bundle,
 )
 from plopp.research.registry import ExperimentRegistry, get_git_commit, stable_hash
 from plopp.research.risk import PortfolioState, RiskConfig, RiskManager
@@ -26,10 +27,17 @@ from plopp.research.simulator import (
     FillResult,
     ReplayAdapter,
     SimulationConfig,
+    reconstruct_book_asof,
     settle_binary_position,
     walk_book_taker,
 )
-from plopp.research.stats import brier_score, diebold_mariano_clustered, log_loss, summarize_simulation
+from plopp.research.stats import (
+    brier_score,
+    diebold_mariano_clustered,
+    log_loss,
+    stratify_amendment1_regimes,
+    summarize_simulation,
+)
 from plopp.research.strategy import DecisionContext, OrderIntent
 
 FIXED_HORIZONS_S = [750.0, 600.0, 450.0, 300.0, 180.0, 120.0, 60.0, 30.0]
@@ -195,6 +203,7 @@ def run_signal_triggered_replay(
     twap_correction: bool = True,
     git_commit: str = "unknown",
     config_hash: str = "r2trig",
+    poly_deltas_by_slug: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
 ) -> dict[str, Any]:
     """Signal-triggered entry: scans point-in-time every `scan_step_s` and enters first qualifying signal."""
     import random
@@ -222,6 +231,16 @@ def run_signal_triggered_replay(
         dn_rows = poly_snaps_by_slug.get(slug, {}).get("Down", [])
         up_ts = [int(r["recv_ts_ns"]) for r in up_rows]
         dn_ts = [int(r["recv_ts_ns"]) for r in dn_rows]
+        slug_deltas = (poly_deltas_by_slug or {}).get(slug, {})
+        up_deltas = slug_deltas.get("Up", [])
+        dn_deltas = slug_deltas.get("Down", [])
+        up_d_ts = [int(r["recv_ts_ns"]) for r in up_deltas]
+        dn_d_ts = [int(r["recv_ts_ns"]) for r in dn_deltas]
+        slug_trades = poly_trades_by_slug.get(slug, [])
+        trades_by_out = {
+            outc: [tr for tr in slug_trades if tr.get("outcome") in (outc, None)]
+            for outc in ("Up", "Down")
+        }
 
         entered = False
         last_reason = "no_trigger_in_window"
@@ -230,9 +249,10 @@ def run_signal_triggered_replay(
         h = start_horizon_s
 
         while h >= stop_horizon_s:
-            dec_ts = w_end - int(h * 1e9)
+            dec_ts = w_end - int(h * 1_000_000_000)
             h -= scan_step_s
-            day_utc = dt.datetime.fromtimestamp(dec_ts / 1e9, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+            day_utc = dt.datetime.fromtimestamp(dec_ts // 1_000_000_000, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+            utc_hour = dt.datetime.fromtimestamp(dec_ts // 1_000_000_000, tz=dt.timezone.utc).hour
             portfolio.reset_day_if_needed(day_utc)
 
             s_end = bisect.bisect_right(spot_ts, dec_ts)
@@ -240,9 +260,12 @@ def run_signal_triggered_replay(
                 continue
             pit_spots = spot_rows[max(0, s_end - 120) : s_end]
             up_row = find_asof_row(up_rows, up_ts, dec_ts)
-            dn_row = find_asof_row(dn_rows, dn_ts, dec_ts)
-            up_view = book_row_to_view(up_row)
-            dn_view = book_row_to_view(dn_row)
+            up_view = reconstruct_book_asof(
+                snaps=up_rows, snap_ts=up_ts, deltas=up_deltas, delta_ts=up_d_ts, target_ts_ns=dec_ts
+            )
+            dn_view = reconstruct_book_asof(
+                snaps=dn_rows, snap_ts=dn_ts, deltas=dn_deltas, delta_ts=dn_d_ts, target_ts_ns=dec_ts
+            )
             if not up_view.synced or not dn_view.synced or up_view.mid_price is None:
                 continue
 
@@ -314,6 +337,8 @@ def run_signal_triggered_replay(
             lat_ms = max(1.0, latency_ms * rng.uniform(0.85, 1.15))
             adapter = ReplayAdapter(
                 books_by_outcome={"Up": (up_rows, up_ts), "Down": (dn_rows, dn_ts)},
+                deltas_by_outcome={"Up": (up_deltas, up_d_ts), "Down": (dn_deltas, dn_d_ts)},
+                trades_by_outcome=trades_by_out,
                 latency_ns=int(lat_ms * 1_000_000),
                 fee_multiplier=fee_multiplier,
                 slippage_multiplier=slippage_multiplier,
@@ -363,6 +388,8 @@ def run_signal_triggered_replay(
                     "config_hash": config_hash,
                     "model_version": "R2-TRIG:1.0",
                     "features": feats,
+                    "utc_hour": utc_hour,
+                    "realized_vol": feats["vol_per_sqrt_s"],
                 }
             )
             f_probs.append(p_up)
@@ -424,29 +451,20 @@ def run_r2_study() -> dict[str, Any]:
     )
     fee_engine = TimeVersionedFeeEngine.from_sqlite(Path("data/metadata.sqlite"))
 
-    meta = reader.load_metadata(end_ts_ns=DEFAULT_FREEZE_TS_NS, caller="run_r2")
-    df_spot = reader.load_table(source="binance", table="binance_book_snapshots", end_ts_ns=DEFAULT_FREEZE_TS_NS, caller="run_r2")
-    df_poly_snaps = reader.load_table(source="polymarket", table="polymarket_book_snapshots", end_ts_ns=DEFAULT_FREEZE_TS_NS, caller="run_r2")
-    df_poly_trades = reader.load_table(source="polymarket", table="polymarket_trades", end_ts_ns=DEFAULT_FREEZE_TS_NS, caller="run_r2")
-    df_bin_trades = reader.load_table(source="binance", table="binance_trades", end_ts_ns=DEFAULT_FREEZE_TS_NS, caller="run_r2")
-
-    spot_rows = df_spot.to_dicts() if df_spot.height else []
-    bt_rows = df_bin_trades.to_dicts() if df_bin_trades.height else []
-
-    poly_snaps_by_slug: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    books_flat_by_slug: dict[str, list[dict[str, Any]]] = {}
-    if df_poly_snaps.height:
-        for r in df_poly_snaps.to_dicts():
-            slug = r["market_slug"]
-            outc = r["outcome"]
-            poly_snaps_by_slug.setdefault(slug, {}).setdefault(outc, []).append(r)
-            if outc == "Up":
-                books_flat_by_slug.setdefault(slug, []).append(r)
-
-    poly_trades_by_slug: dict[str, list[dict[str, Any]]] = {}
-    if df_poly_trades.height:
-        for r in df_poly_trades.to_dicts():
-            poly_trades_by_slug.setdefault(r["market_slug"], []).append(r)
+    bundle = load_study_bundle(
+        reader,
+        end_ts_ns=DEFAULT_FREEZE_TS_NS,
+        caller="run_r2",
+        trade_intervals_offsets_s=((800.0, 25.0),),
+    )
+    meta = bundle["meta"]
+    spot_rows = bundle["spot_rows"]
+    bt_rows = bundle["bt_rows"]
+    poly_snaps_by_slug = bundle["poly_snaps_by_slug"]
+    poly_deltas_by_slug = bundle["poly_deltas_by_slug"]
+    books_flat_by_slug = bundle["up_books_by_slug"]
+    down_books_by_slug = bundle["down_books_by_slug"]
+    poly_trades_by_slug = bundle["poly_trades_by_slug"]
 
     clob_rtts = sorted(float(p["rtt_ms"]) for p in meta["latency_probes"] if p["target"] == "polymarket_clob")
     rtt_p50 = float(np.percentile(clob_rtts, 50)) if clob_rtts else 65.0
@@ -482,6 +500,7 @@ def run_r2_study() -> dict[str, Any]:
             gaps=meta["gaps"],
             clock_drifts=meta["clock_drift"],
             books_by_slug=books_flat_by_slug,
+            down_books_by_slug=down_books_by_slug,
             decision_offset_from_end_s=h,
         )
         inc = excl.included_markets
@@ -553,6 +572,7 @@ def run_r2_study() -> dict[str, Any]:
             n_markets_excluded=len(excl.excluded_markets),
             spot_rows=spot_rows,
             poly_snaps_by_slug=poly_snaps_by_slug,
+            poly_deltas_by_slug=poly_deltas_by_slug,
             poly_trades_by_slug=poly_trades_by_slug,
             binance_trades=bt_rows,
             fee_engine=fee_engine,
@@ -570,6 +590,7 @@ def run_r2_study() -> dict[str, Any]:
         gaps=meta["gaps"],
         clock_drifts=meta["clock_drift"],
         books_by_slug=books_flat_by_slug,
+        down_books_by_slug=down_books_by_slug,
         decision_offset_from_end_s=300.0,
     )
     inc_trig = excl_trig.included_markets
@@ -579,6 +600,7 @@ def run_r2_study() -> dict[str, Any]:
         markets=inc_trig,
         spot_rows=spot_rows,
         poly_snaps_by_slug=poly_snaps_by_slug,
+        poly_deltas_by_slug=poly_deltas_by_slug,
         poly_trades_by_slug=poly_trades_by_slug,
         binance_trades=bt_rows,
         fee_engine=fee_engine,
@@ -597,6 +619,7 @@ def run_r2_study() -> dict[str, Any]:
         bankroll_usd=risk_cfg.bankroll_usd,
     )
     trig_metrics["risk_triggers"] = trig_out["risk_triggers"]
+    trig_metrics["regime_slices"] = stratify_amendment1_regimes(trig_out["decisions"])
     trig_metrics["median_entry_horizon_s"] = (
         round(float(np.median(trig_out["entry_horizons_s"])), 1)
         if trig_out["entry_horizons_s"]
@@ -614,11 +637,13 @@ def run_r2_study() -> dict[str, Any]:
     )
     registry.record_decisions(f"R2-TRIG-t{trial_num:04d}", trig_out["decisions"])
 
-    # Pessimistic corner sensitivity on R2-TRIG
+    # Pessimistic corner sensitivity on R2-TRIG (must also count toward global trials!)
+    pess_trial = registry.increment_trial_counter()
     pess_out = run_signal_triggered_replay(
         markets=inc_trig,
         spot_rows=spot_rows,
         poly_snaps_by_slug=poly_snaps_by_slug,
+        poly_deltas_by_slug=poly_deltas_by_slug,
         poly_trades_by_slug=poly_trades_by_slug,
         binance_trades=bt_rows,
         fee_engine=fee_engine,
@@ -627,6 +652,7 @@ def run_r2_study() -> dict[str, Any]:
         fee_multiplier=1.5,
         slippage_multiplier=1.5,
         git_commit=git_commit,
+        config_hash="r2trig_pess",
     )
     pess_metrics = summarize_simulation(
         decisions=pess_out["decisions"],
@@ -635,8 +661,18 @@ def run_r2_study() -> dict[str, Any]:
         outcomes_y=pess_out["y_list"],
         n_markets_total=n_total,
         n_markets_excluded=len(excl_trig.excluded_markets),
-        global_trials=registry.get_trial_count(),
+        global_trials=pess_trial,
         bankroll_usd=risk_cfg.bankroll_usd,
+    )
+    registry.record_experiment(
+        experiment_id=f"R2-TRIG-PESS-t{pess_trial:04d}",
+        hypothesis_id="R2-TRIG",
+        trial_number=pess_trial,
+        git_commit=git_commit,
+        config_hash="r2trig_pess",
+        data_window_hash=stable_hash([m["slug"] for m in inc_trig]),
+        status="completed",
+        metrics=pess_metrics,
     )
 
     summary = {
