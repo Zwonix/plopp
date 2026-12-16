@@ -17,7 +17,12 @@ from plopp.research.registry import (
     ExperimentRegistry,
     UnregisteredHypothesisError,
 )
-from plopp.research.risk import PortfolioState, RiskConfig, RiskManager, binary_kelly_fraction
+from plopp.research.risk import (
+    PortfolioState,
+    RiskConfig,
+    RiskManager,
+    binary_kelly_fraction,
+)
 from plopp.research.runner import Always50Strategy, ExperimentRunner
 from plopp.research.simulator import (
     SimulationConfig,
@@ -614,7 +619,9 @@ def test_underpowered_gate_in_runner_and_dashboard(tmp_path):
 def test_c3_stats_weighted_ci_clustered_dm_dsr_pbo_and_logit_cal():
     """Verify dollar-weighted ROI CI containment, clustered DM invariance, exact DSR, PBO & logit cal."""
     import math
+
     import numpy as np
+
     from plopp.research.stats import (
         compute_pbo_cscv,
         deflated_sharpe_ratio,
@@ -938,6 +945,7 @@ def test_h6_risk_manager_sell_edge_kelly_hard_cap_and_binding_max_bet():
 def test_o1_vectorized_slicer_ewma_glm_parity_and_amendment1_slices(tmp_path):
     """Verify NumPy window slicer, EWMA vol recency weighting, GLMFairValueStrategy cfg_hash & parity, and Amendment 1 slices."""
     import polars as pl
+
     from plopp.research.pit_reader import slice_trades_for_windows
     from plopp.research.runner import GLMFairValueStrategy
     from plopp.research.stats import stratify_amendment1_regimes
@@ -1021,7 +1029,7 @@ def test_o1_vectorized_slicer_ewma_glm_parity_and_amendment1_slices(tmp_path):
     import datetime as dt
 
     def _ns(y, m, d):
-        return int(dt.datetime(y, m, d, 12, 0, tzinfo=dt.timezone.utc).timestamp()) * 1_000_000_000
+        return int(dt.datetime(y, m, d, 12, 0, tzinfo=dt.UTC).timestamp()) * 1_000_000_000
 
     decs = [
         {"decision": "TRADE", "filled_usd": 10.0, "pnl_usd": 5.0, "decision_ts_ns": _ns(2026, 12, 20), "realized_vol": 0.0001},
@@ -1035,6 +1043,92 @@ def test_o1_vectorized_slicer_ewma_glm_parity_and_amendment1_slices(tmp_path):
     assert slices["non_holiday"]["net_roi"] == pytest.approx(0.5, abs=1e-6)
     assert slices["vol_terciles"]["low_vol"]["n_trades"] == 1
     assert slices["vol_terciles"]["high_vol"]["n_trades"] == 1
+
+
+def test_property_fees_kelly_and_book_walk_invariants() -> None:
+    """Property sweep: fee bounds, Kelly monotonicity/caps, and walk_book_taker budget invariants."""
+    import random
+
+    from plopp.research.fees import FeeSchedule, TimeVersionedFeeEngine
+    from plopp.research.risk import binary_kelly_fraction
+    from plopp.research.simulator import walk_book_taker
+    from plopp.research.strategy import OrderBookView
+
+    rng = random.Random(20261217)
+    sched_disabled = FeeSchedule(
+        captured_ts_ns=0,
+        fee_type="free",
+        rate=0.25,
+        exponent=1.0,
+        taker_only=True,
+        rebate_rate=0.2,
+        fees_enabled=False,
+    )
+
+    for _ in range(150):
+        price = round(rng.uniform(0.02, 0.98), 4)
+        shares = rng.uniform(1.0, 200.0)
+        rate = rng.uniform(0.01, 0.25)
+        exp = rng.choice([1.0, 2.0])
+        sched = FeeSchedule(
+            captured_ts_ns=0,
+            fee_type="prop",
+            rate=rate,
+            exponent=exp,
+            taker_only=rng.choice([True, False]),
+            rebate_rate=0.2,
+            fees_enabled=True,
+        )
+        taker_fee = TimeVersionedFeeEngine.compute_fee_usd(
+            shares=shares, price=price, is_maker=False, schedule=sched
+        )
+        maker_fee = TimeVersionedFeeEngine.compute_fee_usd(
+            shares=shares, price=price, is_maker=True, schedule=sched, include_rebate=False
+        )
+        double_taker = TimeVersionedFeeEngine.compute_fee_usd(
+            shares=2.0 * shares, price=price, is_maker=False, schedule=sched
+        )
+        assert taker_fee >= 0.0
+        assert 0.0 <= maker_fee <= taker_fee + 1e-12
+        assert double_taker == pytest.approx(2.0 * taker_fee, rel=1e-9, abs=1e-12)
+        assert (
+            TimeVersionedFeeEngine.compute_fee_usd(
+                shares=shares, price=price, is_maker=False, schedule=sched_disabled
+            )
+            == 0.0
+        )
+
+        # Kelly bounds & monotonicity in prob_win
+        p1 = rng.uniform(0.01, 0.97)
+        p2 = rng.uniform(p1, 0.99)
+        c = rng.uniform(0.02, 0.96)
+        k1 = binary_kelly_fraction(p1, c)
+        k2 = binary_kelly_fraction(p2, c)
+        assert 0.0 <= k1 <= k2 <= 1.0
+        if p1 <= c:
+            assert k1 == 0.0
+
+        # Taker book-walk never spends more than budget and stays within valid ask bounds
+        p_best = round(rng.uniform(0.15, 0.80), 2)
+        asks = tuple((round(min(0.99, p_best + 0.01 * i), 2), rng.uniform(5.0, 40.0)) for i in range(4))
+        bids = tuple((round(max(0.01, p_best - 0.02 - 0.01 * i), 2), rng.uniform(5.0, 40.0)) for i in range(4))
+        book = OrderBookView(bids=bids, asks=asks, recv_ts_ns=1_000_000_000, synced=True)
+        budget = rng.uniform(2.0, 50.0)
+        fill = walk_book_taker(
+            book=book,
+            side="BUY",
+            size_usd=budget,
+            tick_size=0.01,
+            min_order_size=1.0,
+            fee_schedule=sched,
+            slippage_multiplier=rng.choice([1.0, 1.5]),
+        )
+        assert fill.filled_usd <= budget + 1e-5
+        if fill.filled:
+            assert fill.filled_shares >= 1.0
+            assert asks[0][0] - 1e-6 <= fill.avg_fill_price <= 0.999
+            assert fill.fee_usd >= 0.0
+
 
 
 

@@ -30,7 +30,7 @@ def _snapshot_sqlite(src_path: Path, dst_path: Path) -> bool:
 
 def seconds_until_next_utc(*, hour: int = 0, minute: int = 5, now_utc: dt.datetime | None = None) -> float:
     """Seconds until the next occurrence of (hour, minute) UTC."""
-    now = now_utc or dt.datetime.now(dt.timezone.utc)
+    now = now_utc or dt.datetime.now(dt.UTC)
     candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if candidate <= now:
         candidate += dt.timedelta(days=1)
@@ -65,7 +65,7 @@ def create_backup(
     Never modifies or deletes raw Parquet files. Uses POSIX forward slashes in tar headers.
     """
     backup_dir.mkdir(parents=True, exist_ok=True)
-    today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    today_utc = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d")
     stamp = target_date or today_utc
     archive_path = backup_dir / f"plopp-backup-{stamp}.tar.gz"
     tmp_archive = backup_dir / f".plopp-backup-{stamp}.tar.gz.tmp"
@@ -138,7 +138,7 @@ async def run_daily_backup_loop(
         try:
             await asyncio.wait_for(stopper.wait(), timeout=delay)
             break
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
         try:
             await asyncio.to_thread(
@@ -149,5 +149,5 @@ async def run_daily_backup_loop(
                 experiments_db_path=experiments_db_path,
                 keep_last=keep_last,
             )
-        except Exception as exc:
+        except (OSError, sqlite3.Error, tarfile.TarError, ValueError, RuntimeError) as exc:
             log.error("scheduled_backup_failed", error=str(exc))

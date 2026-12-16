@@ -36,7 +36,7 @@ def sigmoid(z: float) -> float:
 
 def fit_l2_logistic(X: np.ndarray, y: np.ndarray, l2: float = 1.0, max_iter: int = 40) -> np.ndarray:
     """Compact Newton-IRLS L2-regularized logistic regression (zero sklearn dependency)."""
-    n, d = X.shape
+    _n, d = X.shape
     w = np.zeros(d, dtype=float)
     reg = np.eye(d, dtype=float) * l2
     reg[0, 0] = 1e-4  # don't heavily shrink intercept

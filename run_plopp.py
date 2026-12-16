@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import webbrowser
 from pathlib import Path
@@ -52,8 +53,9 @@ def _open_browser_when_ready(url: str, health_url: str, stop_flag: threading.Eve
                 if resp.status == 200:
                     webbrowser.open(url)
                     return
-        except Exception:
-            pass
+        except (urllib.error.URLError, OSError, TimeoutError):
+            stop_flag.wait(0.35)
+            continue
         stop_flag.wait(0.35)
 
 

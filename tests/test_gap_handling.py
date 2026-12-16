@@ -1,6 +1,5 @@
 """Unit tests for sequence-gap detection and resync triggers."""
 
-import asyncio
 import json
 
 import aiohttp

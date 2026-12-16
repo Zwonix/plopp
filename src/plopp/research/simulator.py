@@ -11,9 +11,19 @@ from typing import Any
 
 from plopp.orderbook import L2OrderBook
 from plopp.research.fees import FeeSchedule, TimeVersionedFeeEngine
-from plopp.research.pit_reader import book_row_to_view, extract_pit_features_asof, find_asof_row
+from plopp.research.pit_reader import (
+    book_row_to_view,
+    extract_pit_features_asof,
+    find_asof_row,
+)
 from plopp.research.risk import PortfolioState, RiskConfig, RiskManager
-from plopp.research.strategy import DecisionContext, EnvironmentAdapter, OrderBookView, OrderIntent, Strategy
+from plopp.research.strategy import (
+    DecisionContext,
+    EnvironmentAdapter,
+    OrderBookView,
+    OrderIntent,
+    Strategy,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,7 +413,7 @@ def run_replay_simulation(
         w_start = int(m["start_ts_ns"])
         w_end = int(m["end_ts_ns"])
         dec_ts = w_end - int(sim_config.decision_offset_from_end_s * 1e9)
-        day_utc = dt.datetime.fromtimestamp(dec_ts / 1e9, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+        day_utc = dt.datetime.fromtimestamp(dec_ts / 1e9, tz=dt.UTC).strftime("%Y-%m-%d")
         portfolio.reset_day_if_needed(day_utc)
 
         # Slice point-in-time spot/trades up to dec_ts
@@ -451,7 +461,7 @@ def run_replay_simulation(
             continue
 
         # Add time-of-day UTC sinusoidal features
-        utc_hour = dt.datetime.fromtimestamp(dec_ts / 1e9, tz=dt.timezone.utc).hour
+        utc_hour = dt.datetime.fromtimestamp(dec_ts / 1e9, tz=dt.UTC).hour
         feats["utc_hour"] = float(utc_hour)
         feats["hour_sin"] = math.sin(2.0 * math.pi * utc_hour / 24.0)
         feats["hour_cos"] = math.cos(2.0 * math.pi * utc_hour / 24.0)

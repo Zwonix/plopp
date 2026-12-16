@@ -94,3 +94,52 @@ def test_binance_buffered_sync_happy_path_and_stale_snapshot():
     assert bb.last_update_id == 105
     assert bb.book.best_bid() == 50001.0
     assert bb.book.best_ask() == 50010.0
+
+
+def test_l2_orderbook_property_invariants() -> None:
+    """Property sweep: L2OrderBook maintains strict ordering, zero-removal, and top-level coherence."""
+    import random
+
+    rng = random.Random(20261217)
+    book = L2OrderBook()
+    for step in range(250):
+        if step % 25 == 0:
+            init_bids = [(round(rng.uniform(0.01, 0.49), 2), round(rng.uniform(1.0, 200.0), 2)) for _ in range(8)]
+            init_asks = [(round(rng.uniform(0.51, 0.99), 2), round(rng.uniform(1.0, 200.0), 2)) for _ in range(8)]
+            book.apply_snapshot(bids=init_bids, asks=init_asks)
+        else:
+            side = rng.choice(["BUY", "SELL"])
+            price = round(rng.uniform(0.01, 0.99), 2)
+            size = 0.0 if rng.random() < 0.35 else round(rng.uniform(0.5, 250.0), 2)
+            book.apply_level(side, price, size)
+
+        # Invariant 1: no zero or negative resting sizes remain
+        assert all(sz > 0.0 for sz in book.bids.values())
+        assert all(sz > 0.0 for sz in book.asks.values())
+
+        # Invariant 2: top_n strictly ordered descending bids / ascending asks & bounded count
+        top_bids, top_asks = book.top_n(5)
+        assert len(top_bids) <= 5
+        assert len(top_asks) <= 5
+        bid_px = [lvl["price"] for lvl in top_bids]
+        ask_px = [lvl["price"] for lvl in top_asks]
+        assert bid_px == sorted(bid_px, reverse=True)
+        assert ask_px == sorted(ask_px)
+
+        # Invariant 3: best_bid / best_ask / mid / spread agree with extreme resting prices
+        if book.bids:
+            assert book.best_bid() == max(book.bids)
+        else:
+            assert book.best_bid() is None
+        if book.asks:
+            assert book.best_ask() == min(book.asks)
+        else:
+            assert book.best_ask() is None
+
+        if book.bids and book.asks:
+            assert book.mid_price() == (max(book.bids) + min(book.asks)) / 2.0
+            assert abs((book.spread() or 0.0) - (min(book.asks) - max(book.bids))) < 1e-12
+        else:
+            assert book.mid_price() is None
+            assert book.spread() is None
+

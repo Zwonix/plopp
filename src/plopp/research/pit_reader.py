@@ -22,7 +22,7 @@ DEFAULT_FREEZE_TS_NS = 1797454800_000_000_000
 _PART_TS_RE = re.compile(r"part-(\d{8}T\d{6}Z)-")
 
 
-_UNIX_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+_UNIX_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 _NO_FRAMES_RE = re.compile(r"no frames for ([0-9]+(?:\.[0-9]+)?)s")
 
 
@@ -36,7 +36,7 @@ class HoldoutConsumedError(PermissionError):
 
 def _dt_to_epoch_ns(d: dt.datetime) -> int:
     """Convert timezone-aware/naive UTC datetime to exact integer epoch nanoseconds without float64 loss."""
-    d_utc = d.astimezone(dt.timezone.utc) if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
+    d_utc = d.astimezone(dt.UTC) if d.tzinfo else d.replace(tzinfo=dt.UTC)
     delta = d_utc - _UNIX_EPOCH
     return (
         delta.days * 86_400_000_000_000
@@ -62,7 +62,7 @@ def _part_file_ts_ns(path: Path) -> int | None:
     if not m:
         return None
     try:
-        parsed = dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
+        parsed = dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.UTC)
         return _dt_to_epoch_ns(parsed)
     except ValueError:
         return None
@@ -97,9 +97,11 @@ def extract_pit_features_asof(
     spot_ts = int(valid_spots[-1]["recv_ts_ns"]) if valid_spots else 0
 
     # Realized vol per sqrt(sec) via EWMA (exponentially weighted squared log returns per sqrt(dt))
+    from itertools import pairwise
+
     spot_window = valid_spots[-60:]
     log_rets: list[float] = []
-    for a, b in zip(spot_window, spot_window[1:]):
+    for a, b in pairwise(spot_window):
         pa, pb = a.get("mid_price"), b.get("mid_price")
         dt_s = (int(b["recv_ts_ns"]) - int(a["recv_ts_ns"])) / 1e9
         if pa and pb and pa > 0 and pb > 0 and dt_s > 0.1:

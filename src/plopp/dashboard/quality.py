@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import structlog
 from aiohttp import web
 from rich.console import Console
 from rich.table import Table
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
     from plopp.dashboard.demo import DemoDataGenerator
     from plopp.dashboard.live_state import LiveStateHub
 
+_log = structlog.get_logger(__name__)
 _STATIC_DIR = Path(__file__).parent / "static"
 _ALLOWED_STATIC = {
     "styles.css": "text/css; charset=utf-8",
@@ -128,7 +130,7 @@ def _scan_raw_parquet_metrics(
                     s_ent["files"] += 1
                     s_ent["_bytes"] += sz
 
-                    hour_key = dt.datetime.fromtimestamp(mtime, tz=dt.timezone.utc).strftime(
+                    hour_key = dt.datetime.fromtimestamp(mtime, tz=dt.UTC).strftime(
                         "%Y-%m-%d %H:00"
                     )
                     hourly_bytes[hour_key] = hourly_bytes.get(hour_key, 0) + sz
@@ -196,7 +198,7 @@ def _cached_data_growth(raw_dir: Path, free_bytes: int) -> dict[str, Any]:
 def _load_research_summary(db_path: Path = Path("research_out/experiments.sqlite")) -> dict[str, Any]:
     """Read-only summary of Phase 2 experiments for the Dashboard 'Forskning' section."""
     n_req_2pp = 4900
-    empty = {
+    empty: dict[str, Any] = {
         "global_trials": 0,
         "experiments_count": 0,
         "hypotheses_count": 0,
@@ -252,7 +254,8 @@ def _load_research_summary(db_path: Path = Path("research_out/experiments.sqlite
             "is_underpowered": is_underpowered,
             "power_label": "UNDERPOWERED (PILOT - insufficient sample)" if is_underpowered else "POWERED",
         }
-    except Exception:
+    except (sqlite3.Error, KeyError, TypeError, ValueError) as exc:
+        _log.warning("research_summary_read_failed", path=str(db_path), error=str(exc))
         return empty
     finally:
         conn.close()
@@ -275,7 +278,7 @@ def _read_health_sql_snapshot(db_path: Path) -> tuple[list[dict[str, Any]], list
         run_elapsed_s = None
         if run_row:
             end_ns = run_row["stopped_ts_ns"] or int(
-                dt.datetime.now(dt.timezone.utc).timestamp() * 1e9
+                dt.datetime.now(dt.UTC).timestamp() * 1e9
             )
             run_elapsed_s = max(1.0, (end_ns - run_row["started_ts_ns"]) / 1e9)
 
@@ -430,7 +433,7 @@ def collect_quality_metrics(
             run_elapsed_s = None
             if run_row:
                 end_ns = run_row["stopped_ts_ns"] or int(
-                    dt.datetime.now(dt.timezone.utc).timestamp() * 1e9
+                    dt.datetime.now(dt.UTC).timestamp() * 1e9
                 )
                 run_elapsed_s = max(1.0, (end_ns - run_row["started_ts_ns"]) / 1e9)
 
@@ -604,7 +607,7 @@ def collect_quality_metrics(
         )
 
     now_ns = time.time_ns()
-    disk_dict = {
+    disk_dict: dict[str, Any] = {
         "used_percent": round(disk.used_percent, 2),
         "free_gb": round(disk.free_bytes / (1024**3), 2),
         "raw_data_mb": round(raw_bytes / (1024**2), 3),
@@ -619,7 +622,7 @@ def collect_quality_metrics(
         feeds=banner_feeds,
         recent_gaps=outage_gaps or gap_events_recent,
         latest_drift_ms=latest_drift.get("offset_ms") if latest_drift else None,
-        disk_used_pct=disk_dict["used_percent"],
+        disk_used_pct=float(disk_dict["used_percent"]),
         thresholds=thresholds,
         mode=mode,
         now_ns=now_ns,
@@ -655,7 +658,7 @@ def collect_quality_metrics(
     return {
         "mode": mode,
         "region": config.region,
-        "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "generated_utc": dt.datetime.now(dt.UTC).isoformat(),
         "thresholds": thresholds.model_dump(),
         "banner": banner,
         "progress": progress,
@@ -763,7 +766,7 @@ def _check_auth_token(request: web.Request, expected_token: str) -> bool:
             _, _, pwd = decoded.partition(":")
             candidate = pwd if ":" in decoded else decoded
             return hmac.compare_digest(candidate, expected_token)
-        except Exception:
+        except (ValueError, UnicodeDecodeError):
             return False
     return False
 
@@ -810,8 +813,8 @@ def create_dashboard_app(
         for resp in list(active_streams):
             try:
                 await resp.write_eof()
-            except Exception:
-                pass
+            except (OSError, ConnectionResetError) as exc:
+                _log.debug("sse_stream_eof_ignored", error=str(exc))
 
     app.on_shutdown.append(on_shutdown)
 
@@ -830,7 +833,7 @@ def create_dashboard_app(
             return web.json_response({"authenticated": True})
         try:
             body = await request.json()
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError):
             body = {}
         tok = str(body.get("token") or "")
         if not tok or not hmac.compare_digest(tok, expected):
@@ -895,15 +898,15 @@ def create_dashboard_app(
                             live_snap["price_history"], 180, "btc_mid"
                         )
                     payload["live"] = live_snap
-                    payload["generated_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                    payload["generated_utc"] = dt.datetime.now(dt.UTC).isoformat()
                 else:
                     payload = await asyncio.to_thread(collect_quality_metrics, config, None)
 
-                frame = f"data: {json.dumps(payload)}\n\n".encode("utf-8")
+                frame = f"data: {json.dumps(payload)}\n\n".encode()
                 await resp.write(frame)
                 try:
                     await asyncio.wait_for(shutdown_event.wait(), timeout=interval)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     pass
         except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError):
             pass

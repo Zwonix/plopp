@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import bisect
 import json
+import logging
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +45,7 @@ class TimeVersionedFeeEngine:
         self._timestamps = [s.captured_ts_ns for s in ordered]
 
     @classmethod
-    def from_sqlite(cls, db_path: Path) -> "TimeVersionedFeeEngine":
+    def from_sqlite(cls, db_path: Path) -> TimeVersionedFeeEngine:
         if not db_path.exists():
             return cls([DEFAULT_FEE_SCHEDULE])
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -64,7 +67,8 @@ class TimeVersionedFeeEngine:
             if r["fee_schedule_json"]:
                 try:
                     fs_raw = json.loads(r["fee_schedule_json"])
-                except Exception:
+                except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                    _log.warning("invalid_fee_schedule_json: %s", exc)
                     fs_raw = {}
             schedules.append(
                 FeeSchedule(

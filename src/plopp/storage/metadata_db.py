@@ -8,7 +8,6 @@ from typing import Any
 
 import aiosqlite
 
-
 _DDL = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;

@@ -209,8 +209,8 @@ class DemoDataGenerator:
                 "resolution_source": "https://data.chain.link/streams/btc-usd-twap-60s-streams",
                 "price_to_beat": self._strike,
                 "final_price": None,
-                "event_start_time": dt.datetime.fromtimestamp(start_s, tz=dt.timezone.utc).isoformat(),
-                "end_date": dt.datetime.fromtimestamp(end_s, tz=dt.timezone.utc).isoformat(),
+                "event_start_time": dt.datetime.fromtimestamp(start_s, tz=dt.UTC).isoformat(),
+                "end_date": dt.datetime.fromtimestamp(end_s, tz=dt.UTC).isoformat(),
                 "tick_size": 0.01,
                 "min_order_size": 5.0,
                 "fee_type": "crypto_btc_5m_15m_fees",
@@ -235,8 +235,8 @@ class DemoDataGenerator:
                     "resolution_source": "https://data.chain.link/streams/btc-usd-twap-60s-streams",
                     "price_to_beat": k,
                     "final_price": f_price,
-                    "event_start_time": dt.datetime.fromtimestamp(ms, tz=dt.timezone.utc).isoformat(),
-                    "end_date": dt.datetime.fromtimestamp(ms + 900, tz=dt.timezone.utc).isoformat(),
+                    "event_start_time": dt.datetime.fromtimestamp(ms, tz=dt.UTC).isoformat(),
+                    "end_date": dt.datetime.fromtimestamp(ms + 900, tz=dt.UTC).isoformat(),
                     "tick_size": 0.01,
                     "min_order_size": 5.0,
                     "fee_type": "crypto_btc_5m_15m_fees",
@@ -274,7 +274,7 @@ class DemoDataGenerator:
         ]
 
         # 28-day calendar (14 days recorded, day 15-28 future, cutoff at day 21)
-        today = dt.datetime.now(dt.timezone.utc).date()
+        today = dt.datetime.now(dt.UTC).date()
         start_date = today - dt.timedelta(days=13)
         calendar = []
         for idx in range(28):
@@ -373,7 +373,7 @@ class DemoDataGenerator:
         growth_series = [
             {"label": f"D{i+1:02d}", "total_mb": round(18.5 * (i + 1), 1)} for i in range(14)
         ]
-        data_growth = {
+        data_growth: dict[str, Any] = {
             "series": growth_series,
             "by_source": [
                 {"source": "polymarket", "files": 1120, "size_mb": 194.8},
@@ -501,7 +501,7 @@ class DemoDataGenerator:
         return {
             "mode": "demo",
             "region": self._cfg.region,
-            "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "generated_utc": dt.datetime.now(dt.UTC).isoformat(),
             "thresholds": thresholds.model_dump(),
             "banner": banner,
             "progress": progress,
@@ -567,8 +567,8 @@ class DemoDataGenerator:
                         "condition_id": "0xdemo",
                         "question": "Bitcoin Up or Down (Demo)",
                         "price_to_beat": self._strike,
-                        "event_start_time": dt.datetime.fromtimestamp(start_s, tz=dt.timezone.utc).isoformat(),
-                        "end_date": dt.datetime.fromtimestamp(end_s, tz=dt.timezone.utc).isoformat(),
+                        "event_start_time": dt.datetime.fromtimestamp(start_s, tz=dt.UTC).isoformat(),
+                        "end_date": dt.datetime.fromtimestamp(end_s, tz=dt.UTC).isoformat(),
                         "resolution_source": "https://data.chain.link/streams/btc-usd-twap-60s-streams",
                         "fee_type": "crypto_btc_5m_15m_fees",
                         "fee_schedule_json": '{"exponent": 1, "rate": 0.05, "takerOnly": true, "rebateRate": 0.2}',

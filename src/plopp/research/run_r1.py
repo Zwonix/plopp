@@ -33,7 +33,11 @@ from plopp.research.runner import (
     naive_phi_prob,
     purged_kfold_splits,
 )
-from plopp.research.simulator import SimulationConfig, reconstruct_book_asof, run_replay_simulation
+from plopp.research.simulator import (
+    SimulationConfig,
+    reconstruct_book_asof,
+    run_replay_simulation,
+)
 from plopp.research.stats import stratify_amendment1_regimes, summarize_simulation
 from plopp.research.strategy import DecisionContext
 
@@ -107,7 +111,7 @@ def _build_feature_table(
         if feats["spot_price"] is None:
             continue
 
-        utc_h = dt.datetime.fromtimestamp(dec_ts // 1_000_000_000, tz=dt.timezone.utc).hour
+        utc_h = dt.datetime.fromtimestamp(dec_ts // 1_000_000_000, tz=dt.UTC).hour
         ctx = DecisionContext(
             decision_ts_ns=dec_ts,
             market_slug=slug,
@@ -463,7 +467,7 @@ def run_r1_study() -> dict[str, Any]:
         }
 
     summary = {
-        "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "generated_utc": dt.datetime.now(dt.UTC).isoformat(),
         "git_commit": get_git_commit(),
         "freeze_ts_ns": DEFAULT_FREEZE_TS_NS,
         "n_markets_total": n_total,

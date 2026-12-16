@@ -144,7 +144,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         with chosen.open("r", encoding="utf-8") as fh:
             loaded = yaml.safe_load(fh) or {}
             if not isinstance(loaded, dict):
-                raise ValueError(f"Config file {chosen} must parse to a mapping")
+                raise TypeError(f"Config file {chosen} must parse to a mapping")
             yaml_data = loaded
     elif config_path is not None:
         raise FileNotFoundError(f"Config file not found: {chosen}")

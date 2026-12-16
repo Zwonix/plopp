@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 from pathlib import Path
-from typing import Optional
+from typing import Annotated
 
 import typer
 from aiohttp import web
@@ -27,13 +27,15 @@ app = typer.Typer(
 
 @app.command()
 def record(
-    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to YAML config file."),
-    duration: Optional[float] = typer.Option(
-        None, "--duration", "-d", help="Optional run duration in seconds (default: run until stopped)."
-    ),
-    no_dashboard: bool = typer.Option(
-        False, "--no-dashboard", help="Disable the embedded HTTP quality dashboard."
-    ),
+    config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to YAML config file.")] = None,
+    duration: Annotated[
+        float | None,
+        typer.Option("--duration", "-d", help="Optional run duration in seconds (default: run until stopped)."),
+    ] = None,
+    no_dashboard: Annotated[
+        bool,
+        typer.Option("--no-dashboard", help="Disable the embedded HTTP quality dashboard."),
+    ] = False,
 ) -> None:
     """Start the Milestone 1 read-only market data recorder."""
     cfg = load_config(config)
@@ -48,7 +50,7 @@ def record(
 
 @app.command("quality-report")
 def quality_report(
-    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to YAML config file."),
+    config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to YAML config file.")] = None,
 ) -> None:
     """Print a data-quality summary report from recorded SQLite & Parquet files."""
     cfg = load_config(config)
@@ -57,10 +59,19 @@ def quality_report(
 
 @app.command()
 def dashboard(
-    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to YAML config file."),
-    demo: bool = typer.Option(False, "--demo", help="Run with realistic synthetic demo data (no recorder needed)."),
-    host: Optional[str] = typer.Option(None, "--host", help="Bind host override (default from config: 127.0.0.1)."),
-    port: Optional[int] = typer.Option(None, "--port", help="Bind port override (default from config: 8787)."),
+    config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to YAML config file.")] = None,
+    demo: Annotated[
+        bool,
+        typer.Option("--demo", help="Run with realistic synthetic demo data (no recorder needed)."),
+    ] = False,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", help="Bind host override (default from config: 127.0.0.1)."),
+    ] = None,
+    port: Annotated[
+        int | None,
+        typer.Option("--port", help="Bind port override (default from config: 8787)."),
+    ] = None,
 ) -> None:
     """Run the standalone read-only HTTP data-quality dashboard."""
     cfg = load_config(config)
@@ -74,10 +85,19 @@ def dashboard(
 
 @app.command()
 def replay(
-    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to YAML config file."),
-    date: Optional[str] = typer.Option(None, "--date", help="Filter UTC date partition (YYYY-MM-DD)."),
-    speed: float = typer.Option(1.0, "--speed", help="Replay speed multiplier (0 = unthrottled)."),
-    limit: int = typer.Option(25, "--limit", help="Maximum events to print (0 = unlimited)."),
+    config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to YAML config file.")] = None,
+    date: Annotated[
+        str | None,
+        typer.Option("--date", help="Filter UTC date partition (YYYY-MM-DD)."),
+    ] = None,
+    speed: Annotated[
+        float,
+        typer.Option("--speed", help="Replay speed multiplier (0 = unthrottled)."),
+    ] = 1.0,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", help="Maximum events to print (0 = unlimited)."),
+    ] = 25,
 ) -> None:
     """Stream recorded Parquet events back in original chronological order."""
     cfg = load_config(config)
@@ -87,7 +107,7 @@ def replay(
         count = 0
         async for ev in replayer.stream(speed=speed, limit=limit if limit > 0 else None):
             ts_iso = dt.datetime.fromtimestamp(
-                ev.recv_ts_ns / 1_000_000_000, tz=dt.timezone.utc
+                ev.recv_ts_ns / 1_000_000_000, tz=dt.UTC
             ).isoformat()
             gap_tag = " [GAP]" if ev.is_gap_marker else ""
             summary_keys = {
@@ -115,16 +135,19 @@ def replay(
 
 @app.command()
 def backup(
-    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to YAML config file."),
-    date: Optional[str] = typer.Option(
-        None, "--date", help="Specific UTC date partition (YYYY-MM-DD); default archives all closed partitions."
-    ),
-    daily: bool = typer.Option(
-        False, "--daily", help="Keep running and execute daily scheduled backups at 00:05 UTC."
-    ),
-    keep_last: int = typer.Option(
-        14, "--keep-last", help="Number of daily .tar.gz archives to retain."
-    ),
+    config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to YAML config file.")] = None,
+    date: Annotated[
+        str | None,
+        typer.Option("--date", help="Specific UTC date partition (YYYY-MM-DD); default archives all closed partitions."),
+    ] = None,
+    daily: Annotated[
+        bool,
+        typer.Option("--daily", help="Keep running and execute daily scheduled backups at 00:05 UTC."),
+    ] = False,
+    keep_last: Annotated[
+        int,
+        typer.Option("--keep-last", help="Number of daily .tar.gz archives to retain."),
+    ] = 14,
 ) -> None:
     """Create a compressed .tar.gz backup of closed UTC partitions and SQLite metadata."""
     cfg = load_config(config)

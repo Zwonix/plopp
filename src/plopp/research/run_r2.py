@@ -5,7 +5,6 @@ from __future__ import annotations
 import bisect
 import datetime as dt
 import json
-import math
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +21,11 @@ from plopp.research.pit_reader import (
 )
 from plopp.research.registry import ExperimentRegistry, get_git_commit, stable_hash
 from plopp.research.risk import PortfolioState, RiskConfig, RiskManager
-from plopp.research.runner import ExperimentRunner, FairValueTakerStrategy, naive_phi_prob
+from plopp.research.runner import (
+    ExperimentRunner,
+    FairValueTakerStrategy,
+    naive_phi_prob,
+)
 from plopp.research.simulator import (
     FillResult,
     ReplayAdapter,
@@ -251,8 +254,8 @@ def run_signal_triggered_replay(
         while h >= stop_horizon_s:
             dec_ts = w_end - int(h * 1_000_000_000)
             h -= scan_step_s
-            day_utc = dt.datetime.fromtimestamp(dec_ts // 1_000_000_000, tz=dt.timezone.utc).strftime("%Y-%m-%d")
-            utc_hour = dt.datetime.fromtimestamp(dec_ts // 1_000_000_000, tz=dt.timezone.utc).hour
+            day_utc = dt.datetime.fromtimestamp(dec_ts // 1_000_000_000, tz=dt.UTC).strftime("%Y-%m-%d")
+            utc_hour = dt.datetime.fromtimestamp(dec_ts // 1_000_000_000, tz=dt.UTC).hour
             portfolio.reset_day_if_needed(day_utc)
 
             s_end = bisect.bisect_right(spot_ts, dec_ts)
@@ -676,7 +679,7 @@ def run_r2_study() -> dict[str, Any]:
     )
 
     summary = {
-        "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "generated_utc": dt.datetime.now(dt.UTC).isoformat(),
         "git_commit": git_commit,
         "global_trials": registry.get_trial_count(),
         "rtt_p50_ms": round(rtt_p50, 2),

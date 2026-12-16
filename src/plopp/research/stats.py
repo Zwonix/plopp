@@ -195,7 +195,7 @@ def diebold_mariano_clustered(
         var_mean = (g / (g - 1.0)) * (sum_sq / (n * n))
         df = g - 1
     else:
-        lag = max(0, min(n - 2, int(round(n ** (1.0 / 3.0))) if max_lag is None else int(max_lag)))
+        lag = max(0, min(n - 2, round(n ** (1.0 / 3.0)) if max_lag is None else int(max_lag)))
         gamma0 = float(np.dot(centered, centered)) / n
         lrv = gamma0
         for k in range(1, lag + 1):
@@ -235,7 +235,7 @@ def block_bootstrap_ci(
         return (v, v)
     rng = np.random.default_rng(seed)
     bs = max(1, min(block_size, n))
-    n_blocks = int(math.ceil(n / bs))
+    n_blocks = math.ceil(n / bs)
     means = np.empty(n_boot, dtype=float)
     for b in range(n_boot):
         starts = rng.integers(0, n, size=n_blocks)
@@ -264,7 +264,7 @@ def weighted_block_bootstrap_roi_ci(
         return (roi, roi)
     rng = np.random.default_rng(seed)
     bs = max(1, min(block_size, n))
-    n_blocks = int(math.ceil(n / bs))
+    n_blocks = math.ceil(n / bs)
     rois = np.empty(n_boot, dtype=float)
     for b in range(n_boot):
         starts = rng.integers(0, n, size=n_blocks)
@@ -385,7 +385,7 @@ def required_sample_size_binary(edge_pp: float = 0.02, p_base: float = 0.50) -> 
     if abs(edge_pp) < 1e-6:
         return 999999
     var = p_base * (1.0 - p_base)
-    return int(math.ceil(((1.96 + 0.84) ** 2) * var / (edge_pp ** 2)))
+    return math.ceil(((1.96 + 0.84) ** 2) * var / (edge_pp ** 2))
 
 
 def required_sample_size_roi(
@@ -399,7 +399,7 @@ def required_sample_size_roi(
         return 999999
     z_a = norm_ppf(1.0 - alpha / 2.0)
     z_b = norm_ppf(power)
-    return int(math.ceil(((z_a + z_b) ** 2) * (roi_sd ** 2) / (edge_roi ** 2)))
+    return math.ceil(((z_a + z_b) ** 2) * (roi_sd ** 2) / (edge_roi ** 2))
 
 
 def summarize_simulation(
@@ -559,7 +559,7 @@ def stratify_amendment1_regimes(decisions: list[dict[str, Any]]) -> dict[str, An
     for d in trades:
         ts_ns = d.get("decision_ts_ns")
         if ts_ns is not None:
-            dt_utc = dt.datetime.fromtimestamp(int(ts_ns) // 1_000_000_000, tz=dt.timezone.utc)
+            dt_utc = dt.datetime.fromtimestamp(int(ts_ns) // 1_000_000_000, tz=dt.UTC)
             if (dt_utc.month, dt_utc.day) not in _HOLIDAY_MONTH_DAYS:
                 non_holiday.append(d)
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import json
 import math
 import os
 import sqlite3
@@ -70,7 +69,7 @@ def downsample_series(
 def _fmt_hhmm_utc(ts_ns: int | None) -> str:
     if not ts_ns:
         return "--:--"
-    return dt.datetime.fromtimestamp(ts_ns / 1e9, tz=dt.timezone.utc).strftime("%H:%M")
+    return dt.datetime.fromtimestamp(ts_ns / 1e9, tz=dt.UTC).strftime("%H:%M")
 
 
 def _fmt_iso_ts_s(val: str | None) -> float | None:
@@ -303,23 +302,23 @@ def build_calendar_progress(
     for m in markets_list:
         ts_ns = m.get("discovered_ts_ns")
         if ts_ns:
-            d_str = dt.datetime.fromtimestamp(ts_ns / 1e9, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+            d_str = dt.datetime.fromtimestamp(ts_ns / 1e9, tz=dt.UTC).strftime("%Y-%m-%d")
             mkts_by_date[d_str] = mkts_by_date.get(d_str, 0) + 1
             recorded_dates.add(d_str)
 
     gaps_by_date: dict[str, int] = {}
     for g in gap_events:
-        d_str = dt.datetime.fromtimestamp(g["recv_ts_ns"] / 1e9, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+        d_str = dt.datetime.fromtimestamp(g["recv_ts_ns"] / 1e9, tz=dt.UTC).strftime("%Y-%m-%d")
         gaps_by_date[d_str] = gaps_by_date.get(d_str, 0) + 1
 
-    today = dt.datetime.now(dt.timezone.utc).date()
+    today = dt.datetime.now(dt.UTC).date()
     if recorded_dates:
         start_date = dt.date.fromisoformat(min(recorded_dates))
     else:
         start_date = today
 
     target_days = thresholds.target_days
-    cutoff_day_index = int(round(target_days * thresholds.holdout_ratio))  # e.g. 21
+    cutoff_day_index = round(target_days * thresholds.holdout_ratio)  # e.g. 21
     cutoff_date = (start_date + dt.timedelta(days=cutoff_day_index)).isoformat()
 
     calendar: list[dict[str, Any]] = []
@@ -413,9 +412,9 @@ def compute_quality_and_power(
         elif start_s is not None and end_s is not None:
             w_start_ns = int(start_s * 1e9)
             w_end_ns = int(end_s * 1e9)
-            if any(w_start_ns <= int(g["recv_ts_ns"]) <= w_end_ns for g in severe_gaps):
-                is_excluded = True
-            elif any(w_start_ns <= ts <= w_end_ns for ts in bad_drift_ns):
+            if any(w_start_ns <= int(g["recv_ts_ns"]) <= w_end_ns for g in severe_gaps) or any(
+                w_start_ns <= ts <= w_end_ns for ts in bad_drift_ns
+            ):
                 is_excluded = True
 
         if is_excluded:
@@ -666,8 +665,8 @@ def _percentile(sorted_vals: list[float], pct: float) -> float | None:
     if len(sorted_vals) == 1:
         return round(sorted_vals[0], 2)
     idx = (len(sorted_vals) - 1) * pct
-    lo = int(math.floor(idx))
-    hi = int(math.ceil(idx))
+    lo = math.floor(idx)
+    hi = math.ceil(idx)
     if lo == hi:
         return round(sorted_vals[lo], 2)
     frac = idx - lo
@@ -764,7 +763,7 @@ def compute_data_growth(raw_dir: Path, free_bytes: int) -> dict[str, Any]:
                     e["files"] += 1
                     e["_bytes"] += sz
 
-                    hour_key = dt.datetime.fromtimestamp(mtime, tz=dt.timezone.utc).strftime(
+                    hour_key = dt.datetime.fromtimestamp(mtime, tz=dt.UTC).strftime(
                         "%Y-%m-%d %H:00"
                     )
                     hourly_bytes[hour_key] = hourly_bytes.get(hour_key, 0) + sz

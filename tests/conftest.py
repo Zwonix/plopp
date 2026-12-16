@@ -1,6 +1,7 @@
 """Shared pytest fixtures."""
 
 from pathlib import Path
+
 import pytest
 
 

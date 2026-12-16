@@ -15,7 +15,6 @@ from plopp.dashboard.demo import DemoDataGenerator
 from plopp.dashboard.live_state import LiveStateHub
 from plopp.dashboard.quality import (
     _RAW_SCAN_CACHE,
-    collect_fast_health,
     collect_quality_metrics,
     create_dashboard_app,
 )
@@ -411,8 +410,8 @@ async def test_h5_dashboard_does_not_truncate_markets_outages_or_fake_rates(tmp_
     for idx in range(520):
         start_s = 1_797_374_000 + idx * 900
         end_s = start_s + 900
-        st_iso = dt.datetime.fromtimestamp(start_s, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        en_iso = dt.datetime.fromtimestamp(end_s, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        st_iso = dt.datetime.fromtimestamp(start_s, tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        en_iso = dt.datetime.fromtimestamp(end_s, tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         await db.upsert_market(
             {
                 "condition_id": f"0x{idx:04x}",
@@ -470,9 +469,11 @@ async def test_h5_dashboard_does_not_truncate_markets_outages_or_fake_rates(tmp_
 
 def test_m5_config_ignores_empty_env_and_subprocess_builder(tmp_path, monkeypatch):
     """Empty env strings in .env must not clobber non-empty YAML values, and run_plopp isolates dashboard."""
-    from pathlib import Path
     import sys
+    from pathlib import Path
+
     import yaml
+
     from plopp.config import load_config
 
     yaml_cfg = tmp_path / "cfg.yaml"

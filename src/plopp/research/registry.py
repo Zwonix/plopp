@@ -117,7 +117,7 @@ def get_git_commit() -> str:
             text=True,
         ).strip()
         return out or "unknown"
-    except Exception:
+    except (subprocess.SubprocessError, OSError):
         return "unknown"
 
 
@@ -149,7 +149,7 @@ class ExperimentRegistry:
         description: str,
         is_primary: bool = False,
     ) -> None:
-        now_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+        now_utc = dt.datetime.now(dt.UTC).isoformat()
         self._conn.execute(
             """
             INSERT OR IGNORE INTO hypotheses
@@ -196,7 +196,7 @@ class ExperimentRegistry:
         allowed: bool,
         reason: str = "",
     ) -> None:
-        now_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+        now_utc = dt.datetime.now(dt.UTC).isoformat()
         self._conn.execute(
             """
             INSERT INTO data_access_log
@@ -223,7 +223,7 @@ class ExperimentRegistry:
         return bool(row and row["consumed"])
 
     def mark_holdout_consumed(self, dataset_key: str, freeze_ts_ns: int, reason: str) -> None:
-        now_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+        now_utc = dt.datetime.now(dt.UTC).isoformat()
         self._conn.execute(
             """
             INSERT INTO holdout_state (dataset_key, freeze_ts_ns, consumed, unlocked_utc, reason)
@@ -250,7 +250,7 @@ class ExperimentRegistry:
         metrics: dict[str, Any],
     ) -> None:
         self.require_registered(hypothesis_id)
-        now_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+        now_utc = dt.datetime.now(dt.UTC).isoformat()
         self._conn.execute(
             """
             INSERT OR REPLACE INTO experiments (

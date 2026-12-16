@@ -182,7 +182,7 @@ async def test_replayer_merges_multiple_sources_in_order(tmp_data_dir):
     wait_s = seconds_until_next_utc(
         hour=0,
         minute=5,
-        now_utc=dt.datetime(2026, 12, 16, 23, 55, 0, tzinfo=dt.timezone.utc),
+        now_utc=dt.datetime(2026, 12, 16, 23, 55, 0, tzinfo=dt.UTC),
     )
     assert wait_s == 600.0
 
@@ -192,6 +192,7 @@ async def test_replayer_streams_batches_and_orders_across_batches(tmp_data_dir):
     """Verify O5 ParquetFile.iter_batches streaming orders multi-batch rows cleanly."""
     import pyarrow as pa
     import pyarrow.parquet as pq
+
     from plopp.storage.schemas import SCHEMAS
 
     raw_dir = tmp_data_dir / "raw"
