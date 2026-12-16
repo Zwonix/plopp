@@ -1,5 +1,7 @@
 """Unit tests for append-only Parquet partitioning, SQLite metadata, and chronological replay."""
 
+import datetime as dt
+
 import polars as pl
 import pytest
 
@@ -139,14 +141,50 @@ async def test_replayer_merges_multiple_sources_in_order(tmp_data_dir):
     assert [e.table for e in events] == ["polymarket_trades", "system_gap_events", "binance_trades"]
     assert [e.is_gap_marker for e in events] == [False, True, False]
 
+    import sqlite3
+    import tarfile
+
     # Verify backup archive creation on that UTC date partition (1970-01-01)
+    # including SQLite metadata + experiments snapshots and strictly POSIX arcnames
+    meta_db = tmp_data_dir / "metadata.sqlite"
+    exp_db = tmp_data_dir / "experiments.sqlite"
+    for p, tbl in ((meta_db, "m"), (exp_db, "e")):
+        c = sqlite3.connect(str(p))
+        c.execute(f"CREATE TABLE {tbl} (id INTEGER PRIMARY KEY)")
+        c.execute(f"INSERT INTO {tbl} VALUES (1)")
+        c.commit()
+        c.close()
+
+    bdir = tmp_data_dir / "backups"
     archive = create_backup(
         raw_dir=raw_dir,
-        metadata_db_path=tmp_data_dir / "missing.sqlite",
-        backup_dir=tmp_data_dir / "backups",
+        metadata_db_path=meta_db,
+        experiments_db_path=exp_db,
+        backup_dir=bdir,
         target_date="1970-01-01",
     )
     assert archive.exists()
+    with tarfile.open(archive, "r:gz") as tf:
+        names = tf.getnames()
+    assert "metadata.sqlite" in names
+    assert "research_out/experiments.sqlite" in names
+    assert any(n.startswith("raw/source=binance/table=binance_trades/date=1970-01-01/") for n in names)
+    assert all("\\" not in n for n in names)
+
+    # Verify retention pruning and UTC schedule calculation
+    from plopp.storage.backup import prune_old_backups, seconds_until_next_utc
+
+    for i in range(5):
+        (bdir / f"plopp-backup-2026-01-0{i + 1}.tar.gz").write_bytes(b"x")
+    removed = prune_old_backups(bdir, keep_last=2)
+    assert len(removed) == 4  # 1 (1970-01-01) + 5 = 6 -> keep 2
+    assert len(list(bdir.glob("plopp-backup-*.tar.gz"))) == 2
+    wait_s = seconds_until_next_utc(
+        hour=0,
+        minute=5,
+        now_utc=dt.datetime(2026, 12, 16, 23, 55, 0, tzinfo=dt.timezone.utc),
+    )
+    assert wait_s == 600.0
 
 
 @pytest.mark.asyncio

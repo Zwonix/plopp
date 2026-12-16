@@ -15,7 +15,7 @@ from plopp.dashboard.demo import DemoDataGenerator
 from plopp.dashboard.quality import create_dashboard_app, print_quality_report
 from plopp.recorder import RecorderOrchestrator
 from plopp.replay.replayer import MarketDataReplayer
-from plopp.storage.backup import create_backup
+from plopp.storage.backup import create_backup, run_daily_backup_loop
 from plopp.telemetry.logging import configure_logging
 
 app = typer.Typer(
@@ -119,15 +119,38 @@ def backup(
     date: Optional[str] = typer.Option(
         None, "--date", help="Specific UTC date partition (YYYY-MM-DD); default archives all closed partitions."
     ),
+    daily: bool = typer.Option(
+        False, "--daily", help="Keep running and execute daily scheduled backups at 00:05 UTC."
+    ),
+    keep_last: int = typer.Option(
+        14, "--keep-last", help="Number of daily .tar.gz archives to retain."
+    ),
 ) -> None:
     """Create a compressed .tar.gz backup of closed UTC partitions and SQLite metadata."""
     cfg = load_config(config)
     configure_logging(cfg.log_level, cfg.log_format)
+    exp_db = Path("research_out/experiments.sqlite")
+    if daily:
+        typer.echo("Starting daily backup scheduler (00:05 UTC, Ctrl+C to stop)...")
+        asyncio.run(
+            run_daily_backup_loop(
+                raw_dir=cfg.raw_data_dir,
+                metadata_db_path=cfg.metadata_db_path,
+                backup_dir=cfg.backup_dir,
+                experiments_db_path=exp_db,
+                keep_last=keep_last,
+                run_immediately=True,
+            )
+        )
+        return
+
     archive = create_backup(
         raw_dir=cfg.raw_data_dir,
         metadata_db_path=cfg.metadata_db_path,
         backup_dir=cfg.backup_dir,
+        experiments_db_path=exp_db,
         target_date=date,
+        keep_last=keep_last,
     )
     typer.echo(f"Backup written to {archive}")
 
