@@ -62,8 +62,20 @@ def _cached_data_growth(raw_dir: Path, free_bytes: int) -> dict[str, Any]:
 
 def _load_research_summary(db_path: Path = Path("research_out/experiments.sqlite")) -> dict[str, Any]:
     """Read-only summary of Phase 2 experiments for the Dashboard 'Forskning' section."""
+    n_req_2pp = 4900
+    empty = {
+        "global_trials": 0,
+        "experiments_count": 0,
+        "hypotheses_count": 0,
+        "best": None,
+        "recent": [],
+        "n_req_2pp": n_req_2pp,
+        "n_more_needed": n_req_2pp,
+        "is_underpowered": True,
+        "power_label": "UNDERPOWERED (PILOT - insufficient sample)",
+    }
     if not db_path.exists():
-        return {"global_trials": 0, "experiments_count": 0, "hypotheses_count": 0, "best": None, "recent": []}
+        return empty
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
@@ -93,15 +105,22 @@ def _load_research_summary(db_path: Path = Path("research_out/experiments.sqlite
                 """
             ).fetchall()
         ]
+        best_dict = dict(best_row) if best_row else None
+        best_n_eff = int(best_dict["n_trades"]) if best_dict and best_dict.get("n_trades") else 0
+        is_underpowered = best_n_eff < n_req_2pp
         return {
             "global_trials": trials,
             "experiments_count": n_exp,
             "hypotheses_count": n_hyp,
-            "best": dict(best_row) if best_row else None,
+            "best": best_dict,
             "recent": recent,
+            "n_req_2pp": n_req_2pp,
+            "n_more_needed": max(0, n_req_2pp - best_n_eff),
+            "is_underpowered": is_underpowered,
+            "power_label": "UNDERPOWERED (PILOT - insufficient sample)" if is_underpowered else "POWERED",
         }
     except Exception:
-        return {"global_trials": 0, "experiments_count": 0, "hypotheses_count": 0, "best": None, "recent": []}
+        return empty
     finally:
         conn.close()
 

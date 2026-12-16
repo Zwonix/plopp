@@ -323,4 +323,12 @@ class ExperimentRunner:
             metrics=metrics,
         )
         self.registry.record_decisions(exp_id, sim_out["decisions"])
-        return {"experiment_id": exp_id, "trial_number": trial_num, "metrics": metrics, "decisions": sim_out["decisions"]}
+        return {
+            "experiment_id": exp_id,
+            "trial_number": trial_num,
+            "is_underpowered": metrics["is_underpowered"],
+            "power_label": metrics["power_label"],
+            "promotion_eligible": metrics["promotion_eligible"],
+            "metrics": metrics,
+            "decisions": sim_out["decisions"],
+        }

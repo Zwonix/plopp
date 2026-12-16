@@ -492,3 +492,120 @@ def test_r2_signal_triggered_respects_hazard_cap():
     assert len(out["decisions"]) == 1
     assert out["decisions"][0]["decision"] == "SKIP"
     assert out["decisions"][0]["skip_reason"] == "hazard_decided_outcome_filter"
+
+
+def test_r2_drawdown_breaker_fires_at_most_once_per_window():
+    """Regression test: a halted portfolio must break out of the 15s scan loop per window (<=1 trigger/window, not 47x)."""
+    from plopp.research.run_r2 import run_signal_triggered_replay
+
+    fe = TimeVersionedFeeEngine([])
+    w0 = 1_700_000_000_000_000_000
+    markets = []
+    spot_rows = []
+    poly_snaps = {}
+
+    # Market 1 loses >= 20% drawdown (bankroll=200, max_bet=50 -> 25% loss), then Markets 2 & 3 must each fire <= 1 breaker
+    for idx in range(3):
+        ws = w0 + idx * 900 * 1_000_000_000
+        we = ws + 900 * 1_000_000_000
+        t_scan = we - 750 * 1_000_000_000
+        slug = f"m-dd-{idx}"
+        markets.append(
+            {
+                "slug": slug,
+                "condition_id": f"c{idx}",
+                "start_ts_ns": ws,
+                "end_ts_ns": we,
+                "price_to_beat": 100_000.0,
+                "winning_outcome": "Down",  # Force Up buyer to lose 100% of stake
+                "tick_size": 0.01,
+                "min_order_size": 5.0,
+            }
+        )
+        spot_rows.append({"recv_ts_ns": t_scan - 10_000_000_000, "mid_price": 100_000.0})
+        spot_rows.append({"recv_ts_ns": t_scan - 1_000_000_000, "mid_price": 101_000.0})
+        # Create snapshots across the full 750s -> 60s scan range (every 15s = 47 ticks!)
+        up_snaps = []
+        dn_snaps = []
+        for step in range(47):
+            ts = t_scan + step * 15 * 1_000_000_000
+            spot_rows.append({"recv_ts_ns": ts - 1_000_000_000, "mid_price": 101_000.0})
+            up_snaps.append(
+                {
+                    "recv_ts_ns": ts - 500_000_000,
+                    "best_bid": 0.50,
+                    "best_ask": 0.51,
+                    "mid_price": 0.505,
+                    "spread": 0.01,
+                    "bids": [{"price": 0.50, "size": 500.0}],
+                    "asks": [{"price": 0.51, "size": 500.0}],
+                }
+            )
+            dn_snaps.append(
+                {
+                    "recv_ts_ns": ts - 500_000_000,
+                    "best_bid": 0.49,
+                    "best_ask": 0.50,
+                    "mid_price": 0.495,
+                    "spread": 0.01,
+                    "bids": [{"price": 0.49, "size": 500.0}],
+                    "asks": [{"price": 0.50, "size": 500.0}],
+                }
+            )
+        poly_snaps[slug] = {"Up": up_snaps, "Down": dn_snaps}
+
+    cfg = RiskConfig(bankroll_usd=200.0, max_bet_usd=50.0, max_drawdown_pct=0.05, daily_loss_limit_usd=500.0)
+    out = run_signal_triggered_replay(
+        markets=markets,
+        spot_rows=spot_rows,
+        poly_snaps_by_slug=poly_snaps,
+        poly_trades_by_slug={},
+        binance_trades=[],
+        fee_engine=fe,
+        risk_config=cfg,
+        latency_ms=50.0,
+        scan_step_s=15.0,
+        start_horizon_s=750.0,
+        stop_horizon_s=60.0,
+    )
+    # Market 0 trades and loses > 5% DD, Markets 1 & 2 each trigger max_drawdown_breaker ONCE (total 2, not 94)
+    assert out["risk_triggers"].get("max_drawdown_breaker", 0) == 2
+    assert sum(1 for d in out["decisions"] if d["decision"] == "TRADE") == 1
+
+
+def test_underpowered_gate_in_runner_and_dashboard(tmp_path):
+    """Verify UNDERPOWERED gate flags insufficient sample in both ExperimentRunner and Dashboard summary."""
+    from plopp.dashboard.quality import _load_research_summary
+
+    db_path = tmp_path / "exp.sqlite"
+    reg = ExperimentRegistry(db_path)
+    reg.register_hypothesis(hypothesis_id="H-PILOT", title="Pilot", module="R1", description="pilot test")
+    runner = ExperimentRunner(registry=reg, max_trials_per_run=5)
+    out = runner.run_experiment(
+        hypothesis_id="H-PILOT",
+        strategy=Always50Strategy(),
+        markets=[],
+        n_markets_total=10,
+        n_markets_excluded=0,
+        spot_rows=[],
+        poly_snaps_by_slug={},
+        poly_trades_by_slug={},
+        binance_trades=[],
+        fee_engine=TimeVersionedFeeEngine([]),
+        risk_config=RiskConfig(),
+        sim_config=SimulationConfig(),
+        forecast_probs_by_slug={},
+        market_probs_by_slug={},
+        data_window_hash="pilot",
+    )
+    reg.close()
+
+    assert out["is_underpowered"] is True
+    assert "PILOT - insufficient sample" in out["power_label"]
+    assert out["promotion_eligible"] is False
+    assert out["metrics"]["n_more_needed"] == 4900
+
+    dash = _load_research_summary(db_path)
+    assert dash["is_underpowered"] is True
+    assert "PILOT - insufficient sample" in dash["power_label"]
+    assert dash["n_req_2pp"] == 4900

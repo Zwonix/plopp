@@ -177,6 +177,10 @@ def summarize_simulation(
     dsr = deflated_sharpe_ratio(rois, max(1, global_trials))
     n_req_2pp = required_sample_size_binary(0.02)
     n_eff = n_trades  # 1 trade per non-overlapping 15m BTC window
+    is_underpowered = bool(n_eff < n_req_2pp)
+    power_label = "UNDERPOWERED (PILOT - insufficient sample)" if is_underpowered else "POWERED"
+    n_more_needed = max(0, n_req_2pp - n_eff)
+    promotion_eligible = bool((not is_underpowered) and (ci_low > 0.0) and stable_sign)
 
     return {
         "n_markets_total": n_markets_total,
@@ -184,6 +188,10 @@ def summarize_simulation(
         "n_trades": n_trades,
         "n_eff": n_eff,
         "n_req_2pp": n_req_2pp,
+        "n_more_needed": n_more_needed,
+        "is_underpowered": is_underpowered,
+        "power_label": power_label,
+        "promotion_eligible": promotion_eligible,
         "turnover_usd": round(turnover, 2),
         "total_pnl_usd": round(total_pnl, 2),
         "net_roi": round(net_roi, 5),

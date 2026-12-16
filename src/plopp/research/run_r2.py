@@ -306,6 +306,9 @@ def run_signal_triggered_replay(
             rdec = risk_mgr.evaluate_and_size(intent, ctx, portfolio, fee_multiplier=fee_multiplier)
             if not rdec.approved:
                 last_reason = f"risk:{rdec.reason}"
+                if rdec.reason in ("max_drawdown_breaker", "daily_loss_limit", "losing_streak_cooldown"):
+                    # Portfolio-level halt: do not keep scanning every 15s tick in this window
+                    break
                 continue
 
             lat_ms = max(1.0, latency_ms * rng.uniform(0.85, 1.15))

@@ -532,11 +532,24 @@
     const res = d.research || {};
     document.getElementById("res-trials-pill").textContent =
       `${res.global_trials ?? 0} ${state.lang === "sv" ? "försök" : "trials"}`;
+    const powerPill = document.getElementById("res-power-pill");
+    if (powerPill) {
+      const isUp = res.is_underpowered !== false;
+      powerPill.className = `pill ${isUp ? "pill-warn" : "pill-ok"} mono`;
+      const bestN = res.best?.n_trades ?? 0;
+      const reqN = res.n_req_2pp ?? 4900;
+      powerPill.textContent = isUp
+        ? (state.lang === "sv"
+            ? `PILOT · UNDERDIMENSIONERAD (${bestN}/${reqN})`
+            : `PILOT · UNDERPOWERED (${bestN}/${reqN})`)
+        : `POWERED (${bestN}/${reqN})`;
+    }
     animateCounter(document.getElementById("res-exp-cnt"), res.experiments_count ?? 0);
     animateCounter(document.getElementById("res-trial-cnt"), res.global_trials ?? 0);
     const best = res.best;
     if (best && best.net_roi != null) {
-      document.getElementById("res-best-roi").textContent = `${best.hypothesis_id}: ${(best.net_roi * 100).toFixed(1)}%`;
+      const pilotTag = res.is_underpowered !== false ? " [PILOT]" : "";
+      document.getElementById("res-best-roi").textContent = `${best.hypothesis_id}: ${(best.net_roi * 100).toFixed(1)}%${pilotTag}`;
       document.getElementById("res-best-ci").textContent = `[${(best.ci_low * 100).toFixed(0)}%, ${(best.ci_high * 100).toFixed(0)}%]`;
     } else {
       document.getElementById("res-best-roi").textContent = "--";

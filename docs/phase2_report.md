@@ -1,10 +1,37 @@
-# Phase 2 Research Report — Offline Simulation (R1 & R2)
+# Phase 2 Research Report — Offline Simulation (R1 & R2 — PILOT - insufficient sample)
+
+> [!WARNING]
+> **STATUS: `UNDERPOWERED (PILOT - insufficient sample)`**
+> All R1 and R2 results below are **PILOT** runs on `~22.5h` of discovery data (`N_eff <= 35` vs. `N_req = 4,900` independent markets required per Module J for a 2 pp edge at 95% confidence / 80% power). They validate the pipeline and surface structural risks, **not** tradable edge.
 
 - **Generated (UTC)**: 2026-12-16
 - **Pre-Registration Reference**: [docs/preregistration.md](preregistration.md) (`prereg-v1.2`, freeze cutoff `T_freeze = 2026-12-16T21:00:00Z`)
 - **Code Commit (Latest Research Run)**: `59d6c2c` (discovery freeze `cccbf93`)
-- **Global Trial Counter (`research_out/experiments.sqlite`)**: `27` trials executed (`18` R1 + baselines, `9` R2)
+- **Global Trial Counter (`research_out/experiments.sqlite`)**: `27` trials executed (`18` R1 + baselines, `9` R2 — all `PILOT - insufficient sample`)
 - **Scope**: Read-only offline replay simulation only. Zero live trading, zero private keys, zero wallet integration.
+
+---
+
+## 0. Step 1 Cleanup & Diagnostics (Blocking Pre-Check)
+
+1. **Test & `pit_reader.py` Diff Audit (`484ebb7`)**:
+   - `git show 484ebb7 --stat` confirms `src/plopp/research/pit_reader.py` was **completely untouched** (`0` lines changed since its creation in `59d6c2c`).
+   - No existing test in `tests/test_research.py` was modified or weakened (`+170 / -0` lines: only the 2 newly added R2 tests were appended, fixing their synthetic fixture key from `"bids_json"` to Polars struct `"bids": [{"price": ..., "size": ...}]`).
+2. **Why Valid Synchronized Books Drop from `82%` (`50/61`) at `750s` to `28%` (`17/61`) at `60s` and `7%` (`4/61`) at `30s`**:
+   - **Verdict: Genuinely thin / one-sided order books near expiry — NOT a recorder or book-sync bug.**
+   - Exact breakdown of excluded books across horizons:
+     - `750s`: `one_sided = 0`, `crossed = 0`, `empty = 0`, `no_snap = 4`
+     - `300s`: `one_sided = 1`, `crossed = 0`, `empty = 0`, `no_snap = 3`
+     - `180s`: `one_sided = 7`, `crossed = 0`, `empty = 0`, `no_snap = 3`
+     - `120s`: `one_sided = 20`, `crossed = 0`, `empty = 0`, `no_snap = 2`
+     - `60s`: `one_sided = 36`, `crossed = 0`, `empty = 0`, `no_snap = 2` (`17` bid-only `>= 0.95`, `19` ask-only `<= 0.05`, `0` other)
+     - `30s`: `one_sided = 52`, `crossed = 0`, `empty = 0`, `no_snap = 2`
+   - As the 15m outcome locks in near 0 or 1, market makers cancel the losing side (`best_ask = None` or `best_bid = None`), so `evaluate_exclusions` mechanically excludes the window.
+3. **Why `max_drawdown_breaker` Fired `516` Times Across `29` Trades in `R2-TRIG` (Fixed + Regression Test)**:
+   - **Root Cause**: Inside `run_signal_triggered_replay`, the `while h >= stop_horizon_s:` loop scans every `15s` (`47` ticks per 15m window). Once portfolio drawdown exceeded `15%`, the loop continued calling `risk_mgr.evaluate_and_size()` on every remaining `15s` tick across the `~11` halted windows (`11 * 47 ≈ 517` calls) instead of breaking out of the window on a portfolio-level halt.
+   - **Fix**: Immediately `break` out of the window scan loop when `rdec.reason in ("max_drawdown_breaker", "daily_loss_limit", "losing_streak_cooldown")`, so each halted window logs at most `1` breaker event and cannot burn multi-window cooldowns inside a single window. Verified by `test_r2_drawdown_breaker_fires_at_most_once_per_window`.
+4. **`UNDERPOWERED` Gate**:
+   - Hard-coded in `summarize_simulation()` (`is_underpowered`, `power_label = "UNDERPOWERED (PILOT - insufficient sample)"`, `n_more_needed`, `promotion_eligible = False` whenever `n_eff < n_req_2pp`), surfaced in `ExperimentRunner.run_experiment()` and the Dashboard `"Forskning"` badge (`PILOT · UNDERPOWERED`).
 
 ---
 
@@ -39,7 +66,7 @@ On the frozen ~22.5h discovery set (`61` BTC 15m markets total; `49` included, `
 
 ---
 
-## 2. R1 Primary Study & Baselines (BTC 15m Executable Taker, `T = 300s` to Expiry)
+## 2. R1 Primary Study & Baselines — `PILOT - insufficient sample` (BTC 15m Executable Taker, `T = 300s` to Expiry)
 
 | ID | Description | Trades (`N_eff`) | Net ROI | 95% Clustered CI | Brier (Mkt = `0.1076`) | Log Loss (Mkt = `0.3287`) | DM `p` (vs Mkt) | DSR | 3-Block Stable | Keep? |
 |---|---|---:|---:|---|---:|---:|---:|---:|---|---|
@@ -93,7 +120,7 @@ On the frozen ~22.5h discovery set (`61` BTC 15m markets total; `49` included, `
 
 ---
 
-## 6. R2 Study — Time-to-Expiry, Hazard of Decided Outcome & Signal-Triggered Entry
+## 6. R2 Study — `PILOT - insufficient sample` (Time-to-Expiry, Hazard of Decided Outcome & Signal-Triggered Entry)
 
 - **Scope**: Exploratory (cannot trigger GO alone per Amendment 1). Evaluated on the same frozen `~22.5h` discovery set (`61` BTC 15m markets) at 8 fixed horizons (`750s` down to `30s` before expiry) plus a point-in-time signal-triggered scanner (`R2-TRIG`, scanning every `15s` from `750s` to `60s` with a hazard-of-decided-outcome cap `max(p_up, p_down) < 0.90`).
 - **Measured CLOB RTT**: `p50 = 65.41 ms`, `p95 = 115.38 ms`.
