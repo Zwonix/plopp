@@ -300,11 +300,23 @@ def _read_health_sql_snapshot(db_path: Path) -> tuple[list[dict[str, Any]], list
             """
             SELECT id, recv_ts_ns, feed, stream, reason, expected_seq, actual_seq, gap_duration_ms, details
             FROM gap_events
+            WHERE reason != 'book_integrity_mismatch' OR COALESCE(gap_duration_ms, 0.0) > 5000.0
             ORDER BY id DESC
             LIMIT 200
             """
         ).fetchall():
             gap_events_recent.append(dict(r))
+
+        if not gap_events_recent:
+            for r in conn.execute(
+                """
+                SELECT id, recv_ts_ns, feed, stream, reason, expected_seq, actual_seq, gap_duration_ms, details
+                FROM gap_events
+                ORDER BY id DESC
+                LIMIT 200
+                """
+            ).fetchall():
+                gap_events_recent.append(dict(r))
 
         cd_row = conn.execute(
             "SELECT ts_ns, source, offset_ms, error FROM clock_drift ORDER BY id DESC LIMIT 1"
@@ -402,8 +414,12 @@ def collect_quality_metrics(
     markets_list: list[dict[str, Any]] = []
     fee_snapshot_count = 0
     fee_snapshots_list: list[dict[str, Any]] = []
-    runs: list[dict[str, Any]] = []
+    outage_gaps: list[dict[str, Any]] = []
+    bad_drifts_full: list[dict[str, Any]] = []
+    markets_all_light: list[dict[str, Any]] = []
+    thresholds = config.telemetry.dashboard_thresholds
 
+    runs: list[dict[str, Any]] = []
     if db_path.exists():
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
@@ -451,11 +467,24 @@ def collect_quality_metrics(
                 """
                 SELECT id, recv_ts_ns, feed, stream, reason, expected_seq, actual_seq, gap_duration_ms, details
                 FROM gap_events
+                WHERE reason != 'book_integrity_mismatch' OR COALESCE(gap_duration_ms, 0.0) > 5000.0
                 ORDER BY id DESC
-                LIMIT 200
+                LIMIT 2000
                 """
             ).fetchall():
-                gap_events_recent.append(dict(r))
+                outage_gaps.append(dict(r))
+
+            gap_events_recent = outage_gaps[:200] if outage_gaps else []
+            if not gap_events_recent:
+                for r in conn.execute(
+                    """
+                    SELECT id, recv_ts_ns, feed, stream, reason, expected_seq, actual_seq, gap_duration_ms, details
+                    FROM gap_events
+                    ORDER BY id DESC
+                    LIMIT 200
+                    """
+                ).fetchall():
+                    gap_events_recent.append(dict(r))
 
             cd_row = conn.execute(
                 "SELECT ts_ns, source, offset_ms, error FROM clock_drift ORDER BY id DESC LIMIT 1"
@@ -467,6 +496,12 @@ def collect_quality_metrics(
             ).fetchone()
             if cd_agg:
                 drift_stats = dict(cd_agg)
+
+            for r in conn.execute(
+                "SELECT ts_ns, offset_ms FROM clock_drift WHERE offset_ms IS NOT NULL AND ABS(offset_ms) > ?",
+                (thresholds.error_drift_ms,),
+            ).fetchall():
+                bad_drifts_full.append(dict(r))
 
             cd_hist_rows = conn.execute(
                 """
@@ -519,10 +554,19 @@ def collect_quality_metrics(
                        resolution_status, winning_outcome, discovered_ts_ns, resolved_ts_ns
                 FROM markets
                 ORDER BY COALESCE(end_date, '') DESC, discovered_ts_ns DESC
-                LIMIT 500
+                LIMIT 100
                 """
             ).fetchall():
                 markets_list.append(dict(r))
+
+            for r in conn.execute(
+                """
+                SELECT slug, event_start_time, end_date, closed, winning_outcome, discovered_ts_ns
+                FROM markets
+                ORDER BY discovered_ts_ns ASC
+                """
+            ).fetchall():
+                markets_all_light.append(dict(r))
 
             fs_row = conn.execute("SELECT COUNT(*) AS cnt FROM fee_snapshots").fetchone()
             if fs_row:
@@ -560,7 +604,6 @@ def collect_quality_metrics(
         )
 
     now_ns = time.time_ns()
-    thresholds = config.telemetry.dashboard_thresholds
     disk_dict = {
         "used_percent": round(disk.used_percent, 2),
         "free_gb": round(disk.free_bytes / (1024**3), 2),
@@ -574,7 +617,7 @@ def collect_quality_metrics(
     banner_feeds = _merge_banner_feeds(feeds, live_snapshot)
     banner = evaluate_system_status(
         feeds=banner_feeds,
-        recent_gaps=gap_events_recent,
+        recent_gaps=outage_gaps or gap_events_recent,
         latest_drift_ms=latest_drift.get("offset_ms") if latest_drift else None,
         disk_used_pct=disk_dict["used_percent"],
         thresholds=thresholds,
@@ -583,14 +626,14 @@ def collect_quality_metrics(
     )
     progress = build_calendar_progress(
         raw_dir=config.raw_data_dir,
-        markets_list=markets_list,
-        gap_events=gap_events_recent,
+        markets_list=markets_all_light or markets_list,
+        gap_events=outage_gaps or gap_events_recent,
         thresholds=thresholds,
     )
     collected = compute_quality_and_power(
-        markets_list=markets_list,
-        gap_events=gap_events_recent,
-        clock_drift_history=clock_drift_history,
+        markets_list=markets_all_light or markets_list,
+        gap_events=outage_gaps or gap_events_recent,
+        clock_drift_history=bad_drifts_full or clock_drift_history,
         thresholds=thresholds,
     )
     feed_cards = build_feed_health_cards(

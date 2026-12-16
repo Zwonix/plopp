@@ -388,7 +388,10 @@ def compute_quality_and_power(
         if d.get("offset_ms") is not None and abs(float(d["offset_ms"])) > thresholds.error_drift_ms
     ]
     severe_gaps = [
-        g for g in gap_events if (g.get("gap_duration_ms") or 0.0) / 1000.0 > thresholds.warn_gap_seconds
+        g
+        for g in gap_events
+        if (g.get("gap_duration_ms") or 0.0) / 1000.0 > thresholds.warn_gap_seconds
+        or str(g.get("reason") or "") in ("heartbeat_timeout", "ws_closed", "ws_exception")
     ]
 
     for m in markets_list:
@@ -532,10 +535,10 @@ def build_feed_health_cards(
         }
 
     cards = [
-        _feed_card("polymarket_book", "book", "Polymarket orderbok", "Polymarket Book", "polymarket_clob", poly_spark, 0.95),
-        _feed_card("polymarket_trades", "trade", "Polymarket avslut", "Polymarket Trades", "polymarket_clob", poly_spark, 0.05),
-        _feed_card("binance_depth", "book", "Binance orderbok", "Binance Book", "binance_spot", bin_spark, 0.55),
-        _feed_card("binance_trades", "trade", "Binance avslut", "Binance Trades", "binance_spot", bin_spark, 0.45),
+        _feed_card("polymarket_book", "book", "Polymarket CLOB (totalt)", "Polymarket CLOB (combined)", "polymarket_clob", poly_spark, 1.0),
+        _feed_card("polymarket_trades", "trade", "Polymarket avslut (CLOB-ström)", "Polymarket Trades (CLOB feed)", "polymarket_clob", poly_spark, 1.0),
+        _feed_card("binance_depth", "book", "Binance Spot (totalt)", "Binance Spot (combined)", "binance_spot", bin_spark, 1.0),
+        _feed_card("binance_trades", "trade", "Binance avslut (Spot-ström)", "Binance Trades (Spot feed)", "binance_spot", bin_spark, 1.0),
     ]
 
     # 5. Clock sync

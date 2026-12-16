@@ -357,3 +357,101 @@ def test_raw_disk_scan_ignores_non_parquet_and_matches_partitions(tmp_data_dir):
     assert len(m["disk"]["partitions_detail"]) == 1
     assert m["disk"]["partitions_detail"][0]["size_mb"] == m["disk"]["raw_data_mb"]
 
+
+@pytest.mark.asyncio
+async def test_h5_dashboard_does_not_truncate_markets_outages_or_fake_rates(tmp_data_dir):
+    """Verify outage gaps survive >200 mismatch noise, >500 markets are counted, and feed rates are not artificially split."""
+    cfg = AppConfig(
+        region="h5-test",
+        data_dir=tmp_data_dir,
+        metadata_db_path=tmp_data_dir / "metadata.sqlite",
+    )
+    db = MetadataDB(cfg.metadata_db_path)
+    await db.connect()
+
+    # Old outage (heartbeat_timeout with None duration) buried BEFORE 250 mismatch spam rows
+    base_ts = 1_797_374_000_000_000_000
+    await db.insert_gap_event(
+        {
+            "recv_ts_ns": base_ts + 100_000_000_000,
+            "feed": "polymarket_clob",
+            "stream": "ws",
+            "reason": "heartbeat_timeout",
+            "gap_duration_ms": None,
+            "details": "no frames for 25.0s",
+        }
+    )
+    for i in range(250):
+        await db.insert_gap_event(
+            {
+                "recv_ts_ns": base_ts + 200_000_000_000 + i * 1_000_000,
+                "feed": "polymarket_clob",
+                "stream": "t1",
+                "reason": "book_integrity_mismatch",
+                "gap_duration_ms": None,
+                "details": "spam",
+            }
+        )
+
+    # Insert 520 markets (> old LIMIT 500 cap) including one covering the buried heartbeat_timeout
+    import datetime as dt
+    for idx in range(520):
+        start_s = 1_797_374_000 + idx * 900
+        end_s = start_s + 900
+        st_iso = dt.datetime.fromtimestamp(start_s, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        en_iso = dt.datetime.fromtimestamp(end_s, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        await db.upsert_market(
+            {
+                "condition_id": f"0x{idx:04x}",
+                "market_id": str(idx),
+                "slug": f"btc-updown-15m-{start_s}",
+                "asset": "btc",
+                "timeframe": "15m",
+                "question": "BTC?",
+                "description": "d",
+                "resolution_source": "cl",
+                "price_to_beat": 90000.0,
+                "final_price": 90100.0,
+                "event_start_time": st_iso,
+                "end_date": en_iso,
+                "outcomes": ["Up", "Down"],
+                "clob_token_ids": ["1", "2"],
+                "tick_size": 0.01,
+                "min_order_size": 5.0,
+                "fees_enabled": True,
+                "fee_type": "crypto",
+                "closed": True,
+                "resolution_status": "resolved",
+                "winning_outcome": "Up" if idx % 2 == 0 else "Down",
+                "discovered_ts_ns": start_s * 1_000_000_000,
+                "resolved_ts_ns": end_s * 1_000_000_000,
+                "updated_ts_ns": end_s * 1_000_000_000,
+                "raw_json": "{}",
+            }
+        )
+
+    await db.upsert_feed_heartbeat(
+        feed="polymarket_clob",
+        connected=True,
+        uptime_seconds=100.0,
+        total_messages=1000,
+        gap_count=251,
+        last_msg_ts_ns=base_ts + 500_000_000_000,
+        last_exchange_ts_ms=1797374500000,
+        updated_ts_ns=base_ts + 500_000_000_000,
+    )
+    await db.close()
+
+    m = collect_quality_metrics(cfg)
+    # 1. All 520 markets counted (not truncated at 500!)
+    assert m["collected"]["total_markets"] == 520
+    assert m["collected"]["up_count"] == 260
+    assert m["collected"]["down_count"] == 260
+    # 2. Buried heartbeat_timeout still surfaces in gap_events_recent and flags market 0 excluded!
+    assert any(g["reason"] == "heartbeat_timeout" for g in m["gap_events_recent"])
+    assert m["collected"]["excluded_windows"] >= 1
+    # 3. Feed cards reflect true 10.0 /s feed rate rather than fabricated 9.5 / 0.5 split
+    poly_cards = [c for c in m["feed_cards"] if c["id"].startswith("polymarket_")]
+    assert [c["rate_per_s"] for c in poly_cards] == [10.0, 10.0]
+
+
