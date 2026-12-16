@@ -92,6 +92,7 @@ class AppConfig(BaseSettings):
         env_nested_delimiter="__",
         env_file=".env",
         env_file_encoding="utf-8",
+        env_ignore_empty=True,
         extra="ignore",
     )
 
@@ -123,6 +124,18 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
+def _strip_empty_overrides(data: dict[str, Any]) -> dict[str, Any]:
+    cleaned: dict[str, Any] = {}
+    for k, v in data.items():
+        if isinstance(v, dict):
+            sub = _strip_empty_overrides(v)
+            if sub:
+                cleaned[k] = sub
+        elif v != "":
+            cleaned[k] = v
+    return cleaned
+
+
 def load_config(config_path: str | Path | None = None) -> AppConfig:
     """Load config from YAML file (default config/default.yaml if present) with env overrides."""
     yaml_data: dict[str, Any] = {}
@@ -136,11 +149,8 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     elif config_path is not None:
         raise FileNotFoundError(f"Config file not found: {chosen}")
 
-    # Instantiate BaseSettings so env vars / .env automatically override init_kwargs?
-    # In pydantic-settings v2, init_settings has higher priority than env_settings by default.
-    # To let env vars override YAML cleanly, load env-only settings first and overlay onto YAML,
-    # or pass YAML as defaults where not set in env.
+    # Load env/.env overrides first, ignore empty strings so blank .env keys never clobber YAML.
     env_cfg = AppConfig()
-    env_explicit = env_cfg.model_dump(exclude_unset=True)
+    env_explicit = _strip_empty_overrides(env_cfg.model_dump(exclude_unset=True))
     merged = _deep_merge(yaml_data, env_explicit)
     return AppConfig(**merged)

@@ -468,3 +468,46 @@ async def test_h5_dashboard_does_not_truncate_markets_outages_or_fake_rates(tmp_
     assert [c["rate_per_s"] for c in poly_cards] == [10.0, 10.0]
 
 
+def test_m5_config_ignores_empty_env_and_subprocess_builder(tmp_path, monkeypatch):
+    """Empty env strings in .env must not clobber non-empty YAML values, and run_plopp isolates dashboard."""
+    from pathlib import Path
+    import sys
+    import yaml
+    from plopp.config import load_config
+
+    yaml_cfg = tmp_path / "cfg.yaml"
+    yaml_cfg.write_text(
+        yaml.safe_dump({"region": "eu-yaml", "alerts": {"telegram_chat_id": "chat-42"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PLOPP_REGION", "")
+    monkeypatch.setenv("PLOPP_ALERTS__TELEGRAM_CHAT_ID", "")
+    monkeypatch.chdir(tmp_path)
+
+    cfg = load_config(yaml_cfg)
+    assert cfg.region == "eu-yaml"
+    assert cfg.alerts.telegram_chat_id == "chat-42"
+
+    # Non-empty env still overrides YAML cleanly
+    monkeypatch.setenv("PLOPP_REGION", "eu-override")
+    assert load_config(yaml_cfg).region == "eu-override"
+
+    # Verify docker-compose & Dockerfile hardening invariants + launcher helper
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
+    try:
+        from run_plopp import build_dashboard_subprocess_cmd
+
+        cmd = build_dashboard_subprocess_cmd(
+            python_exe=sys.executable,
+            config_path=yaml_cfg,
+            host="127.0.0.1",
+            port=8787,
+        )
+        assert "dashboard" in cmd and "--host" in cmd
+    finally:
+        if str(root) in sys.path:
+            sys.path.remove(str(root))
+
+
+

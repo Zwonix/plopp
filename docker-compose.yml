@@ -3,16 +3,16 @@ services:
     build: .
     container_name: plopp-recorder
     restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 512m
     env_file:
       - path: .env
         required: false
     environment:
+      - TZ=UTC
       - PLOPP_REGION=${PLOPP_REGION:-eu-north-se-vps}
       - PLOPP_LOG_FORMAT=${PLOPP_LOG_FORMAT:-json}
-      - PLOPP_TELEMETRY__DASHBOARD_HOST=0.0.0.0
-      - PLOPP_TELEMETRY__DASHBOARD_PORT=8787
-    ports:
-      - "127.0.0.1:8787:8787"
+    command: ["record", "--config", "/app/config/default.yaml", "--no-dashboard"]
     volumes:
       - ./data:/app/data
       - ./backups:/app/backups
@@ -20,6 +20,41 @@ services:
     # Note for VPS deployment:
     # Ensure chrony/systemd-timesyncd is running on the host so container wall-clock
     # stays NTP-synced; clock_drift probes also fall back to SNTP UDP against pool.ntp.org.
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "25m"
+        max-file: "5"
+
+  dashboard:
+    build: .
+    container_name: plopp-dashboard
+    restart: unless-stopped
+    stop_grace_period: 15s
+    mem_limit: 384m
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - TZ=UTC
+      - PLOPP_REGION=${PLOPP_REGION:-eu-north-se-vps}
+      - PLOPP_LOG_FORMAT=${PLOPP_LOG_FORMAT:-json}
+      - PLOPP_TELEMETRY__DASHBOARD_HOST=0.0.0.0
+      - PLOPP_TELEMETRY__DASHBOARD_PORT=8787
+    command: ["dashboard", "--config", "/app/config/default.yaml", "--host", "0.0.0.0", "--port", "8787"]
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./data:/app/data:ro
+      - ./backups:/app/backups:ro
+      - ./research_out:/app/research_out:ro
+      - ./config:/app/config:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
     logging:
       driver: "json-file"
       options:
