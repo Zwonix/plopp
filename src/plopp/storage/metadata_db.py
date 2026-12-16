@@ -85,6 +85,8 @@ CREATE TABLE IF NOT EXISTS latency_probes (
     error TEXT
 );
 
+CREATE INDEX IF NOT EXISTS idx_latency_probes_ts ON latency_probes(ts_ns, target);
+
 CREATE TABLE IF NOT EXISTS clock_drift (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_ns INTEGER NOT NULL,
@@ -92,6 +94,8 @@ CREATE TABLE IF NOT EXISTS clock_drift (
     offset_ms REAL,
     error TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_clock_drift_ts ON clock_drift(ts_ns);
 
 CREATE TABLE IF NOT EXISTS feed_heartbeats (
     feed TEXT PRIMARY KEY,

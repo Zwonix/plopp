@@ -225,6 +225,29 @@ async def test_replayer_streams_batches_and_orders_across_batches(tmp_data_dir):
     assert [e.recv_ts_ns for e in events] == sorted(ts_vals)
 
 
+@pytest.mark.asyncio
+async def test_metadata_db_clock_drift_and_latency_indexes_used(tmp_data_dir):
+    """Verify M3 SQLite indexes exist and are utilized by EXPLAIN QUERY PLAN."""
+    import sqlite3
+
+    db_path = tmp_data_dir / "idx_meta.sqlite"
+    db = MetadataDB(db_path)
+    await db.connect()
+    await db.insert_clock_drift({"ts_ns": 1000, "source": "w32tm", "offset_ms": 1.0, "error": None})
+    await db.insert_latency_probe({"ts_ns": 1000, "region": "eu", "target": "clob", "rtt_ms": 20.0, "status_code": 200})
+    await db.close()
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        cd_plan = " ".join(str(r) for r in conn.execute("EXPLAIN QUERY PLAN SELECT * FROM clock_drift WHERE ts_ns <= 2000").fetchall())
+        lp_plan = " ".join(str(r) for r in conn.execute("EXPLAIN QUERY PLAN SELECT * FROM latency_probes WHERE ts_ns <= 2000").fetchall())
+        assert "idx_clock_drift_ts" in cd_plan
+        assert "idx_latency_probes_ts" in lp_plan
+    finally:
+        conn.close()
+
+
+
 
 @pytest.mark.asyncio
 async def test_metadata_db_upsert_and_unresolved_resume(tmp_data_dir):
