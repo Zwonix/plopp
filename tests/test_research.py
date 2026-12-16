@@ -683,3 +683,107 @@ def test_c3_stats_weighted_ci_clustered_dm_dsr_pbo_and_logit_cal():
     assert s_log == pytest.approx(1.0, abs=1e-2)
     assert i_log == pytest.approx(0.0, abs=1e-2)
 
+
+@pytest.mark.asyncio
+async def test_c4_exclusions_and_h3_holdout_metadata_guard_locks(tmp_path):
+    """Verify silent outage exclusions, holdout registry lock, post-cutoff outcome stripping & ns precision."""
+    from plopp.research.pit_reader import _parse_iso_ns
+    from plopp.storage.metadata_db import MetadataDB
+
+    # 1. Exact integer-ns parsing (zero float64 truncation)
+    t0 = _parse_iso_ns("2026-12-16T21:00:00Z")
+    t1 = _parse_iso_ns("2026-12-16T21:00:00.000001Z")
+    assert t0 == 1_797_454_800_000_000_000
+    assert (t1 - t0) == 1_000
+
+    # 2. registry=None cannot bypass holdout lock even when holdout_unlock=True
+    pit_no_reg = PointInTimeReader(
+        raw_dir=tmp_path / "raw",
+        metadata_db_path=tmp_path / "missing.sqlite",
+        cache_dir=tmp_path / "cache",
+        registry=None,
+        freeze_ts_ns=t0,
+    )
+    with pytest.raises(HoldoutAccessError):
+        pit_no_reg.load_metadata(end_ts_ns=t0 + 1, caller="bypass_attempt", holdout_unlock=True)
+
+    # 3. Market resolving AFTER freeze_ts_ns must have outcome stripped by load_metadata
+    db = MetadataDB(tmp_path / "meta.sqlite")
+    await db.connect()
+    await db.upsert_market(
+        {
+            "condition_id": "0xboundary",
+            "market_id": "1",
+            "slug": "btc-updown-15m-boundary",
+            "asset": "btc",
+            "timeframe": "15m",
+            "question": "BTC?",
+            "description": "d",
+            "resolution_source": "cl",
+            "price_to_beat": 90000.0,
+            "final_price": 90100.0,
+            "event_start_time": "2026-12-16T20:45:00Z",
+            "end_date": "2026-12-16T21:00:00Z",
+            "outcomes": ["Up", "Down"],
+            "clob_token_ids": ["a", "b"],
+            "tick_size": 0.01,
+            "min_order_size": 5.0,
+            "fees_enabled": True,
+            "fee_type": "crypto",
+            "closed": True,
+            "resolution_status": "resolved",
+            "winning_outcome": "Up",
+            "discovered_ts_ns": t0 - 900_000_000_000,
+            "resolved_ts_ns": t0 + 45_000_000_000,
+            "updated_ts_ns": t0 + 45_000_000_000,
+            "raw_json": '{"winning":"Up"}',
+        }
+    )
+    await db.close()
+
+    pit = PointInTimeReader(
+        raw_dir=tmp_path / "raw",
+        metadata_db_path=tmp_path / "meta.sqlite",
+        cache_dir=tmp_path / "cache",
+        freeze_ts_ns=t0,
+    )
+    meta = pit.load_metadata(end_ts_ns=t0, caller="test")
+    assert len(meta["markets"]) == 1
+    assert meta["markets"][0]["winning_outcome"] is None
+    assert meta["markets"][0]["resolved_ts_ns"] is None
+    assert meta["markets"][0]["resolution_status"] == "active"
+
+    # 4. Silent heartbeat_timeout (gap_duration_ms=None) + quick ws_reconnected (<5s) must STILL be excluded
+    mkts = [
+        {"slug": "m-hb", "start_ts_ns": 100_000_000_000, "end_ts_ns": 1_000_000_000_000, "winning_outcome": "Up", "price_to_beat": 90000.0},
+        {"slug": "m-unrec", "start_ts_ns": 2_000_000_000_000, "end_ts_ns": 2_900_000_000_000, "winning_outcome": "Up", "price_to_beat": 90000.0},
+        {"slug": "m-down-missing", "start_ts_ns": 4_000_000_000_000, "end_ts_ns": 4_900_000_000_000, "winning_outcome": "Down", "price_to_beat": 90000.0},
+    ]
+    gaps = [
+        {"recv_ts_ns": 500_000_000_000, "feed": "polymarket_clob", "reason": "heartbeat_timeout", "gap_duration_ms": None, "details": "no frames for 25.0s"},
+        {"recv_ts_ns": 501_000_000_000, "feed": "polymarket_clob", "reason": "ws_reconnected", "gap_duration_ms": 940.5, "details": ""},
+        {"recv_ts_ns": 2_500_000_000_000, "feed": "binance_spot", "reason": "ws_closed", "gap_duration_ms": None, "details": ""},
+    ]
+    up_books = {
+        "m-hb": [{"recv_ts_ns": 650_000_000_000, "best_bid": 0.49, "best_ask": 0.51}],
+        "m-unrec": [{"recv_ts_ns": 2_550_000_000_000, "best_bid": 0.49, "best_ask": 0.51}],
+        "m-down-missing": [{"recv_ts_ns": 4_550_000_000_000, "best_bid": 0.49, "best_ask": 0.51}],
+    }
+    dn_books = {
+        "m-hb": [{"recv_ts_ns": 650_000_000_000, "best_bid": 0.49, "best_ask": 0.51}],
+        "m-unrec": [{"recv_ts_ns": 2_550_000_000_000, "best_bid": 0.49, "best_ask": 0.51}],
+        "m-down-missing": [],
+    }
+    excl = PointInTimeReader.evaluate_exclusions(
+        markets=mkts,
+        gaps=gaps,
+        clock_drifts=[],
+        books_by_slug=up_books,
+        down_books_by_slug=dn_books,
+        decision_offset_from_end_s=300.0,
+    )
+    assert len(excl.included_markets) == 0
+    assert excl.counts_by_reason["feed_gap_gt_5s"] == 2
+    assert excl.counts_by_reason["unsynced_or_missing_book"] == 1
+
+

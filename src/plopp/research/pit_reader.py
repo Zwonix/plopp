@@ -21,12 +21,27 @@ DEFAULT_FREEZE_TS_NS = 1797454800_000_000_000
 _PART_TS_RE = re.compile(r"part-(\d{8}T\d{6}Z)-")
 
 
+_UNIX_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+_NO_FRAMES_RE = re.compile(r"no frames for ([0-9]+(?:\.[0-9]+)?)s")
+
+
 class HoldoutAccessError(PermissionError):
     """Raised when attempting to read forward-holdout data without explicit unlock."""
 
 
 class HoldoutConsumedError(PermissionError):
     """Raised when attempting to re-read a holdout dataset already consumed for final evaluation."""
+
+
+def _dt_to_epoch_ns(d: dt.datetime) -> int:
+    """Convert timezone-aware/naive UTC datetime to exact integer epoch nanoseconds without float64 loss."""
+    d_utc = d.astimezone(dt.timezone.utc) if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
+    delta = d_utc - _UNIX_EPOCH
+    return (
+        delta.days * 86_400_000_000_000
+        + delta.seconds * 1_000_000_000
+        + delta.microseconds * 1_000
+    )
 
 
 def _parse_iso_ns(val: str | None) -> int | None:
@@ -36,7 +51,7 @@ def _parse_iso_ns(val: str | None) -> int | None:
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
     try:
-        return int(dt.datetime.fromisoformat(s).timestamp() * 1e9)
+        return _dt_to_epoch_ns(dt.datetime.fromisoformat(s))
     except ValueError:
         return None
 
@@ -47,7 +62,7 @@ def _part_file_ts_ns(path: Path) -> int | None:
         return None
     try:
         parsed = dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
-        return int(parsed.timestamp() * 1e9)
+        return _dt_to_epoch_ns(parsed)
     except ValueError:
         return None
 
@@ -188,7 +203,12 @@ class PointInTimeReader:
         wants_holdout = effective_end > self.freeze_ts_ns
 
         if wants_holdout:
-            if self.registry and self.registry.is_holdout_consumed(self.dataset_key):
+            if self.registry is None:
+                raise HoldoutAccessError(
+                    "Refused access to forward holdout without an ExperimentRegistry "
+                    "(required to enforce one-time unlock and data-access audit logging)."
+                )
+            if self.registry.is_holdout_consumed(self.dataset_key):
                 self.registry.log_data_access(
                     caller=caller,
                     start_ts_ns=start_ts_ns,
@@ -277,8 +297,9 @@ class PointInTimeReader:
             if not files:
                 return pl.DataFrame()
 
-            # Pre-filter part files by UTC filename timestamp (with 60s margin)
-            margin_ns = 60_000_000_000
+            # Pre-filter part files by UTC flush timestamp with a generous 1h margin
+            # so buffered rows written slightly past cutoff are never accidentally skipped.
+            margin_ns = 3_600_000_000_000
             selected: list[str] = []
             for f in files:
                 fts = _part_file_ts_ns(f)
@@ -365,13 +386,21 @@ class PointInTimeReader:
         finally:
             conn.close()
 
-        # Also filter out markets whose end_date is after effective_end (cannot know resolution yet!)
+        # Strip post-cutoff resolution outcomes (never leak future settlement!) and filter end_date <= effective_end
         valid_markets = []
         for m in markets:
             end_ns = _parse_iso_ns(m.get("end_date"))
             if end_ns is not None and end_ns <= effective_end:
                 m["start_ts_ns"] = _parse_iso_ns(m.get("event_start_time")) or (end_ns - 900_000_000_000)
                 m["end_ts_ns"] = end_ns
+                res_ns = m.get("resolved_ts_ns")
+                if res_ns is None or int(res_ns) > effective_end:
+                    m["winning_outcome"] = None
+                    m["final_price"] = None
+                    m["resolved_ts_ns"] = None
+                    m["closed"] = 0
+                    m["resolution_status"] = "active"
+                    m["raw_json"] = "{}"
                 valid_markets.append(m)
 
         return {
@@ -382,6 +411,38 @@ class PointInTimeReader:
         }
 
     @staticmethod
+    def _extract_severe_gaps(gaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Identify gaps > 5s including silent heartbeat timeouts and unrecovered disconnects."""
+        reconnects_by_feed: dict[str, list[int]] = {}
+        for g in gaps:
+            if g.get("reason") == "ws_reconnected" and g.get("feed") and g.get("recv_ts_ns") is not None:
+                reconnects_by_feed.setdefault(str(g["feed"]), []).append(int(g["recv_ts_ns"]))
+        for ts_list in reconnects_by_feed.values():
+            ts_list.sort()
+
+        severe: list[dict[str, Any]] = []
+        for g in gaps:
+            dur = g.get("gap_duration_ms")
+            if dur is not None and float(dur) > 5000.0:
+                severe.append(g)
+                continue
+            reason = str(g.get("reason") or "")
+            if reason == "heartbeat_timeout":
+                m_sec = _NO_FRAMES_RE.search(str(g.get("details") or ""))
+                if m_sec is None or float(m_sec.group(1)) > 5.0:
+                    severe.append(g)
+                continue
+            if reason in ("ws_closed", "ws_exception") and dur is None:
+                ts_ns = int(g["recv_ts_ns"])
+                feed = str(g.get("feed") or "")
+                recs = reconnects_by_feed.get(feed, [])
+                idx = bisect.bisect_left(recs, ts_ns)
+                has_quick_reconnect = idx < len(recs) and (recs[idx] - ts_ns) <= 5_000_000_000
+                if not has_quick_reconnect:
+                    severe.append(g)
+        return severe
+
+    @staticmethod
     def evaluate_exclusions(
         *,
         markets: list[dict[str, Any]],
@@ -389,20 +450,31 @@ class PointInTimeReader:
         clock_drifts: list[dict[str, Any]],
         books_by_slug: dict[str, list[dict[str, Any]]],
         decision_offset_from_end_s: float = 300.0,
+        down_books_by_slug: dict[str, list[dict[str, Any]]] | None = None,
     ) -> ExclusionReport:
         """Apply Amendment 1 mechanical exclusion rules and log exact counts per reason."""
-        severe_gaps = [g for g in gaps if float(g.get("gap_duration_ms") or 0.0) > 5000.0]
+        severe_gaps = PointInTimeReader._extract_severe_gaps(gaps)
         bad_drifts = [int(d["ts_ns"]) for d in clock_drifts if abs(float(d["offset_ms"])) > 100.0]
 
         included: list[dict[str, Any]] = []
         excluded: list[dict[str, Any]] = []
         counts: dict[str, int] = {}
 
+        def _book_ok(snaps: list[dict[str, Any]], dec_ts: int) -> str | None:
+            valid = [s for s in snaps if int(s["recv_ts_ns"]) <= dec_ts]
+            if not valid:
+                return "unsynced_or_missing_book"
+            last_b = valid[-1]
+            bb, ba = last_b.get("best_bid"), last_b.get("best_ask")
+            if bb is None or ba is None or float(bb) >= float(ba):
+                return "unsynced_or_crossed_book"
+            return None
+
         for m in markets:
             slug = m["slug"]
             w_start = int(m["start_ts_ns"])
             w_end = int(m["end_ts_ns"])
-            dec_ts = w_end - int(decision_offset_from_end_s * 1e9)
+            dec_ts = w_end - int(decision_offset_from_end_s * 1_000_000_000)
             reasons: list[str] = []
 
             if not m.get("winning_outcome") or m.get("price_to_beat") is None:
@@ -414,16 +486,12 @@ class PointInTimeReader:
             if any(w_start <= ts <= w_end for ts in bad_drifts):
                 reasons.append("clock_drift_gt_100ms")
 
-            # Check synced non-crossed book at decision time
-            snaps = books_by_slug.get(slug, [])
-            valid_snaps = [s for s in snaps if int(s["recv_ts_ns"]) <= dec_ts]
-            if not valid_snaps:
-                reasons.append("unsynced_or_missing_book")
-            else:
-                last_b = valid_snaps[-1]
-                bb, ba = last_b.get("best_bid"), last_b.get("best_ask")
-                if bb is None or ba is None or float(bb) >= float(ba):
-                    reasons.append("unsynced_or_crossed_book")
+            # Check synced non-crossed Up (and Down if supplied) books at decision time
+            book_err = _book_ok(books_by_slug.get(slug, []), dec_ts)
+            if book_err is None and down_books_by_slug is not None:
+                book_err = _book_ok(down_books_by_slug.get(slug, []), dec_ts)
+            if book_err is not None:
+                reasons.append(book_err)
 
             if reasons:
                 for r in reasons:
