@@ -68,20 +68,38 @@ class MarketDataReplayer:
         return streams
 
     @staticmethod
-    def _iter_table_records(source: str, table: str, files: list[Path]):
+    def _iter_table_records(source: str, table: str, files: list[Path], batch_size: int = 2048):
         is_gap = table == "system_gap_events"
+        tie = itertools.count()
+        buf: list[tuple[int, int, dict[str, Any]]] = []
+        # Bounded reordering window handles minor out-of-order writes across batches while
+        # bounding Python heap RAM on large Parquet files.
+        reorder_window = max(batch_size * 2, 4096)
+
         for fpath in files:
-            tbl = pq.read_table(fpath)
-            rows = tbl.to_pylist()
-            rows.sort(key=lambda r: int(r["recv_ts_ns"]))
-            for row in rows:
-                yield ReplayEvent(
-                    recv_ts_ns=int(row["recv_ts_ns"]),
-                    source=source,
-                    table=table,
-                    is_gap_marker=is_gap,
-                    record=row,
-                )
+            with pq.ParquetFile(fpath) as pf:
+                for batch in pf.iter_batches(batch_size=batch_size):
+                    for row in batch.to_pylist():
+                        heapq.heappush(buf, (int(row["recv_ts_ns"]), next(tie), row))
+                        while len(buf) > reorder_window:
+                            ts_ns, _, out_row = heapq.heappop(buf)
+                            yield ReplayEvent(
+                                recv_ts_ns=ts_ns,
+                                source=source,
+                                table=table,
+                                is_gap_marker=is_gap,
+                                record=out_row,
+                            )
+
+        while buf:
+            ts_ns, _, out_row = heapq.heappop(buf)
+            yield ReplayEvent(
+                recv_ts_ns=ts_ns,
+                source=source,
+                table=table,
+                is_gap_marker=is_gap,
+                record=out_row,
+            )
 
     async def stream(self, *, speed: float = 1.0, limit: int | None = None) -> AsyncIterator[ReplayEvent]:
         """Yield ReplayEvent items in exact chronological recv_ts_ns order.

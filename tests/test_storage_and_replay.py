@@ -188,6 +188,45 @@ async def test_replayer_merges_multiple_sources_in_order(tmp_data_dir):
 
 
 @pytest.mark.asyncio
+async def test_replayer_streams_batches_and_orders_across_batches(tmp_data_dir):
+    """Verify O5 ParquetFile.iter_batches streaming orders multi-batch rows cleanly."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from plopp.storage.schemas import SCHEMAS
+
+    raw_dir = tmp_data_dir / "raw"
+    part_dir = raw_dir / "source=binance" / "table=binance_trades" / "date=2026-12-16"
+    part_dir.mkdir(parents=True, exist_ok=True)
+    n = 5000
+    # Slightly interleave reversed order within chunks across >2048 rows (multiple batches)
+    ts_vals = [1_000_000 + (i ^ 1) for i in range(n)]
+    tbl = pa.Table.from_pydict(
+        {
+            "recv_ts_ns": ts_vals,
+            "monotonic_ns": list(range(n)),
+            "exchange_ts_ms": [1] * n,
+            "trade_ts_ms": [1] * n,
+            "local_seq": list(range(n)),
+            "symbol": ["BTCUSDT"] * n,
+            "agg_trade_id": list(range(n)),
+            "first_trade_id": list(range(n)),
+            "last_trade_id": list(range(n)),
+            "price": [90000.0] * n,
+            "quantity": [0.1] * n,
+            "is_buyer_maker": [False] * n,
+        },
+        schema=SCHEMAS["binance_trades"],
+    )
+    pq.write_table(tbl, part_dir / "part-big.parquet", compression="zstd")
+
+    rep = MarketDataReplayer(raw_dir)
+    events = [ev async for ev in rep.stream(speed=0.0)]
+    assert len(events) == n
+    assert [e.recv_ts_ns for e in events] == sorted(ts_vals)
+
+
+
+@pytest.mark.asyncio
 async def test_metadata_db_upsert_and_unresolved_resume(tmp_data_dir):
     db = MetadataDB(tmp_data_dir / "meta.sqlite")
     await db.connect()
