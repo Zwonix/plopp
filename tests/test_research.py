@@ -787,3 +787,98 @@ async def test_c4_exclusions_and_h3_holdout_metadata_guard_locks(tmp_path):
     assert excl.counts_by_reason["unsynced_or_missing_book"] == 1
 
 
+def test_c2_replay_adapter_deltas_maker_budget_cap_and_fees_disabled():
+    """Verify walk_book_taker budget cap/tick snap, delta reconstruction across latency, MAKER fills, and fees_enabled=False."""
+    from plopp.research.simulator import ReplayAdapter
+
+    sched = FeeSchedule(0, "t", 0.05, 1.0, True, 0.2, fees_enabled=True)
+    sched_disabled = FeeSchedule(0, "free", 0.05, 1.0, True, 0.2, fees_enabled=False)
+    assert TimeVersionedFeeEngine.compute_fee_usd(shares=100.0, price=0.50, is_maker=False, schedule=sched_disabled) == 0.0
+
+    # 1. walk_book_taker with slippage_multiplier=1.5 must stay <= size_usd and round up against BUY on tick grid
+    book = OrderBookView(bids=((0.49, 100.0),), asks=((0.50, 50.0), (0.55, 200.0)), recv_ts_ns=100, synced=True)
+    fill = walk_book_taker(
+        book=book,
+        side="BUY",
+        size_usd=50.0,
+        tick_size=0.01,
+        min_order_size=5.0,
+        fee_schedule=sched,
+        slippage_multiplier=1.5,
+    )
+    assert fill.filled is True
+    assert fill.filled_usd <= 50.0 + 1e-9
+
+    # 2. ReplayAdapter reflects book delta arriving at dec_ts + 50ms when latency_ns=80ms vs 20ms
+    dec_ts = 1_000_000_000
+    snaps = [
+        {
+            "recv_ts_ns": dec_ts - 100_000_000,
+            "exchange_ts_ms": 900,
+            "bids": [{"price": 0.48, "size": 50.0}],
+            "asks": [{"price": 0.50, "size": 100.0}, {"price": 0.54, "size": 100.0}],
+        }
+    ]
+    deltas = [
+        {"recv_ts_ns": dec_ts + 50_000_000, "exchange_ts_ms": 1050, "side": "SELL", "price": 0.50, "size": 0.0}
+    ]
+    trades = [
+        {"recv_ts_ns": dec_ts + 100_000_000, "price": 0.48, "size": 70.0},
+    ]
+    ctx = DecisionContext(
+        decision_ts_ns=dec_ts,
+        market_slug="btc-15m",
+        condition_id="0x1",
+        asset="btc",
+        strike_price=90000.0,
+        window_start_ts_ns=0,
+        window_end_ts_ns=dec_ts + 300_000_000_000,
+        seconds_to_expiry=300.0,
+        tick_size=0.01,
+        min_order_size=5.0,
+        fee_schedule=sched,
+        spot_price=90000.0,
+        spot_recv_ts_ns=dec_ts - 1_000_000,
+        realized_vol_per_sqrt_s=0.0002,
+        up_book=book,
+        down_book=book,
+    )
+    taker_intent = OrderIntent("Up", "BUY", "TAKER", 0.50, 20.0, 0.60, 0.49, 0.11)
+
+    fast_res = ReplayAdapter(
+        books_by_outcome={"Up": (snaps, [dec_ts - 100_000_000])},
+        deltas_by_outcome={"Up": (deltas, [dec_ts + 50_000_000])},
+        latency_ns=20_000_000,
+    ).execute(taker_intent, 20.0, ctx)
+    slow_res = ReplayAdapter(
+        books_by_outcome={"Up": (snaps, [dec_ts - 100_000_000])},
+        deltas_by_outcome={"Up": (deltas, [dec_ts + 50_000_000])},
+        latency_ns=80_000_000,
+    ).execute(taker_intent, 20.0, ctx)
+    assert fast_res["fill"].avg_fill_price == pytest.approx(0.50, abs=1e-6)
+    assert slow_res["fill"].avg_fill_price == pytest.approx(0.54, abs=1e-6)
+
+    # 3. MAKER intent fills passively at limit price with 0 taker fee after depth ahead (50) is cleared
+    maker_intent = OrderIntent("Up", "BUY", "MAKER", 0.48, 24.0, 0.55, 0.49, 0.06)
+    m_res = ReplayAdapter(
+        books_by_outcome={"Up": (snaps, [dec_ts - 100_000_000])},
+        deltas_by_outcome={"Up": (deltas, [dec_ts + 50_000_000])},
+        trades_by_outcome={"Up": trades},
+        latency_ns=20_000_000,
+    ).execute(maker_intent, 24.0, ctx)
+    assert m_res["fill"].filled is True
+    assert m_res["fill"].fee_usd == 0.0
+    assert m_res["fill"].avg_fill_price == 0.48
+    assert m_res["fill"].filled_shares == pytest.approx(20.0, abs=1e-6)  # 70 traded - 50 ahead = 20 filled
+
+    # 4. Crossing MAKER quote rejected post-only
+    cross_maker = OrderIntent("Up", "BUY", "MAKER", 0.52, 24.0, 0.60, 0.49, 0.08)
+    m_cross = ReplayAdapter(
+        books_by_outcome={"Up": (snaps, [dec_ts - 100_000_000])},
+        latency_ns=20_000_000,
+    ).execute(cross_maker, 24.0, ctx)
+    assert m_cross["fill"].filled is False
+    assert m_cross["fill"].reason == "maker_would_cross_spread"
+
+
+

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 import math
 import random
 from dataclasses import dataclass
 from typing import Any
 
+from plopp.orderbook import L2OrderBook
 from plopp.research.fees import FeeSchedule, TimeVersionedFeeEngine
 from plopp.research.pit_reader import book_row_to_view, extract_pit_features_asof, find_asof_row
 from plopp.research.risk import PortfolioState, RiskConfig, RiskManager
@@ -26,6 +28,21 @@ class FillResult:
     reason: str = "filled"
 
 
+def _snap_price_to_tick(price: float, tick_size: float, side: str) -> float:
+    """Round price conservatively against taker onto valid Polymarket tick grid."""
+    if tick_size <= 0.0:
+        return min(0.999, max(0.001, price))
+    steps = price / tick_size
+    snapped = (
+        math.ceil(steps - 1e-12) * tick_size
+        if side.upper() == "BUY"
+        else math.floor(steps + 1e-12) * tick_size
+    )
+    lo = min(0.001, tick_size)
+    hi = max(0.999, 1.0 - tick_size)
+    return round(min(hi, max(lo, snapped)), 6)
+
+
 def walk_book_taker(
     *,
     book: OrderBookView,
@@ -37,12 +54,12 @@ def walk_book_taker(
     fee_multiplier: float = 1.0,
     slippage_multiplier: float = 1.0,
 ) -> FillResult:
-    """Walk recorded L2 book levels conservatively for a taker order."""
+    """Walk recorded L2 book levels conservatively for a taker order within size_usd budget."""
     levels = book.asks if side.upper() == "BUY" else book.bids
     if not levels or size_usd <= 0.0:
         return FillResult(False, False, 0.0, 0.0, 0.0, 0.0, 0.0, "empty_book")
 
-    top_price = levels[0][0]
+    top_price = _snap_price_to_tick(levels[0][0], tick_size, side)
     remaining_usd = size_usd
     total_shares = 0.0
     total_cost = 0.0
@@ -50,8 +67,7 @@ def walk_book_taker(
     for price, avail_shares in levels:
         if avail_shares <= 0.0 or price <= 0.0:
             continue
-        # Enforce tick alignment conservatively (round against taker)
-        eff_price = min(0.999, price) if side.upper() == "BUY" else max(0.001, price)
+        eff_price = _snap_price_to_tick(price, tick_size, side)
         max_level_usd = avail_shares * eff_price
         take_usd = min(remaining_usd, max_level_usd)
         take_shares = take_usd / eff_price
@@ -72,7 +88,14 @@ def walk_book_taker(
     else:
         adj_price = max(0.001, top_price - adj_slippage)
 
+    # Ensure slippage sensitivity scaling never exceeds requested size_usd budget
     adj_cost = total_shares * adj_price
+    if adj_cost > size_usd and adj_price > 0.0:
+        total_shares = size_usd / adj_price
+        adj_cost = size_usd
+        if total_shares < min_order_size:
+            return FillResult(False, False, 0.0, 0.0, 0.0, 0.0, 0.0, "below_min_order_size")
+
     fee_usd = TimeVersionedFeeEngine.compute_fee_usd(
         shares=total_shares,
         price=adj_price,
@@ -193,8 +216,51 @@ def settle_binary_position(
     return filled_usd - liability - fee_usd
 
 
+def reconstruct_book_asof(
+    *,
+    snaps: list[dict[str, Any]],
+    snap_ts: list[int],
+    deltas: list[dict[str, Any]] | None = None,
+    delta_ts: list[int] | None = None,
+    target_ts_ns: int,
+) -> OrderBookView:
+    """Reconstruct L2 book strictly as-of target_ts_ns from snapshots + subsequent deltas."""
+    snap = find_asof_row(snaps, snap_ts, target_ts_ns)
+    if snap is None:
+        return OrderBookView(bids=(), asks=(), recv_ts_ns=0, synced=False)
+
+    snap_recv_ns = int(snap["recv_ts_ns"])
+    snap_ex_ms = snap.get("exchange_ts_ms")
+    if not deltas or not delta_ts:
+        return book_row_to_view(snap)
+
+    start_idx = bisect.bisect_right(delta_ts, snap_recv_ns)
+    end_idx = bisect.bisect_right(delta_ts, target_ts_ns)
+    if end_idx <= start_idx:
+        return book_row_to_view(snap)
+
+    l2 = L2OrderBook()
+    init_bids = ((float(x["price"]), float(x["size"])) for x in (snap.get("bids") or []))
+    init_asks = ((float(x["price"]), float(x["size"])) for x in (snap.get("asks") or []))
+    l2.apply_snapshot(init_bids, init_asks)
+
+    latest_ts = snap_recv_ns
+    for d in deltas[start_idx:end_idx]:
+        d_ex_ms = d.get("exchange_ts_ms")
+        if snap_ex_ms is not None and d_ex_ms is not None and int(d_ex_ms) < int(snap_ex_ms):
+            continue
+        l2.apply_level(str(d.get("side", "")), float(d["price"]), float(d["size"]))
+        latest_ts = max(latest_ts, int(d["recv_ts_ns"]))
+
+    bids_top, asks_top = l2.top_n(None)
+    bids_t = tuple((float(x["price"]), float(x["size"])) for x in bids_top)
+    asks_t = tuple((float(x["price"]), float(x["size"])) for x in asks_top)
+    synced = bool(bids_t and asks_t and bids_t[0][0] < asks_t[0][0])
+    return OrderBookView(bids=bids_t, asks=asks_t, recv_ts_ns=latest_ts, synced=synced)
+
+
 class ReplayAdapter(EnvironmentAdapter):
-    """Offline replay adapter using conservative book-walking and latency injection."""
+    """Offline replay adapter supporting snapshot+delta L2 books, taker walk, and maker queue fills."""
 
     mode = "replay"
 
@@ -202,23 +268,79 @@ class ReplayAdapter(EnvironmentAdapter):
         self,
         *,
         books_by_outcome: dict[str, tuple[list[dict[str, Any]], list[int]]],
+        deltas_by_outcome: dict[str, tuple[list[dict[str, Any]], list[int]]] | None = None,
+        trades_by_outcome: dict[str, list[dict[str, Any]]] | None = None,
         latency_ns: int,
         fee_multiplier: float = 1.0,
         slippage_multiplier: float = 1.0,
+        queue_mode: str = "base",
+        include_rebate: bool = False,
     ) -> None:
         self._books = books_by_outcome
+        self._deltas = deltas_by_outcome or {}
+        self._trades = trades_by_outcome or {}
         self._latency_ns = latency_ns
         self._fee_mult = fee_multiplier
         self._slip_mult = slippage_multiplier
+        self._queue_mode = queue_mode
+        self._include_rebate = include_rebate
 
     def execute(self, intent: OrderIntent, sized_usd: float, ctx: DecisionContext) -> dict[str, Any]:
         exec_ts_ns = ctx.decision_ts_ns + self._latency_ns
         rows, ts_list = self._books.get(intent.outcome, ([], []))
-        # Strictly as-of exec_ts_ns (never uses depth appearing AFTER latency arrival)
-        exec_row = find_asof_row(rows, ts_list, exec_ts_ns)
-        exec_book = book_row_to_view(exec_row)
+        d_rows, d_ts = self._deltas.get(intent.outcome, ([], []))
+        exec_book = reconstruct_book_asof(
+            snaps=rows,
+            snap_ts=ts_list,
+            deltas=d_rows,
+            delta_ts=d_ts,
+            target_ts_ns=exec_ts_ns,
+        )
         if not exec_book.synced:
-            return {"fill": FillResult(False, False, 0.0, 0.0, 0.0, 0.0, 0.0, "unsynced_at_arrival"), "exec_ts_ns": exec_ts_ns}
+            return {
+                "fill": FillResult(False, False, 0.0, 0.0, 0.0, 0.0, 0.0, "unsynced_at_arrival"),
+                "exec_ts_ns": exec_ts_ns,
+            }
+
+        if intent.order_type.upper() == "MAKER":
+            # Reject post-only quote if price already crosses opposing top-of-book at arrival
+            if intent.side.upper() == "BUY" and exec_book.best_ask is not None and intent.limit_price >= exec_book.best_ask - 1e-12:
+                return {
+                    "fill": FillResult(False, False, 0.0, 0.0, 0.0, 0.0, 0.0, "maker_would_cross_spread"),
+                    "exec_ts_ns": exec_ts_ns,
+                    "arrival_best_bid": exec_book.best_bid,
+                    "arrival_best_ask": exec_book.best_ask,
+                }
+            if intent.side.upper() == "SELL" and exec_book.best_bid is not None and intent.limit_price <= exec_book.best_bid + 1e-12:
+                return {
+                    "fill": FillResult(False, False, 0.0, 0.0, 0.0, 0.0, 0.0, "maker_would_cross_spread"),
+                    "exec_ts_ns": exec_ts_ns,
+                    "arrival_best_bid": exec_book.best_bid,
+                    "arrival_best_ask": exec_book.best_ask,
+                }
+
+            same_side = exec_book.bids if intent.side.upper() == "BUY" else exec_book.asks
+            depth_ahead = sum(sz for px, sz in same_side if abs(px - intent.limit_price) <= 1e-9)
+            size_shares = sized_usd / max(0.001, intent.limit_price)
+            future_trades = self._trades.get(intent.outcome, [])
+            fill = simulate_maker_fill(
+                side=intent.side,
+                limit_price=intent.limit_price,
+                size_shares=size_shares,
+                resting_depth_ahead=depth_ahead,
+                future_trades=future_trades,
+                entry_ts_ns=exec_ts_ns,
+                expiry_ts_ns=ctx.window_end_ts_ns,
+                fee_schedule=ctx.fee_schedule,
+                queue_mode=self._queue_mode,
+                include_rebate=self._include_rebate,
+            )
+            return {
+                "fill": fill,
+                "exec_ts_ns": exec_ts_ns,
+                "arrival_best_bid": exec_book.best_bid,
+                "arrival_best_ask": exec_book.best_ask,
+            }
 
         fill = walk_book_taker(
             book=exec_book,
@@ -230,7 +352,12 @@ class ReplayAdapter(EnvironmentAdapter):
             fee_multiplier=self._fee_mult,
             slippage_multiplier=self._slip_mult,
         )
-        return {"fill": fill, "exec_ts_ns": exec_ts_ns, "arrival_best_ask": exec_book.best_ask}
+        return {
+            "fill": fill,
+            "exec_ts_ns": exec_ts_ns,
+            "arrival_best_bid": exec_book.best_bid,
+            "arrival_best_ask": exec_book.best_ask,
+        }
 
 
 @dataclass(slots=True)
@@ -255,6 +382,7 @@ def run_replay_simulation(
     sim_config: SimulationConfig,
     git_commit: str,
     config_hash: str,
+    poly_deltas_by_slug: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
 ) -> dict[str, Any]:
     """Run an event-driven simulation across markets using the unified Strategy interface."""
     rng = random.Random(sim_config.seed)
@@ -297,10 +425,19 @@ def run_replay_simulation(
         up_ts = [int(r["recv_ts_ns"]) for r in up_rows]
         dn_ts = [int(r["recv_ts_ns"]) for r in dn_rows]
 
+        slug_deltas = (poly_deltas_by_slug or {}).get(slug, {})
+        up_deltas = slug_deltas.get("Up", [])
+        dn_deltas = slug_deltas.get("Down", [])
+        up_d_ts = [int(r["recv_ts_ns"]) for r in up_deltas]
+        dn_d_ts = [int(r["recv_ts_ns"]) for r in dn_deltas]
+
         up_row = find_asof_row(up_rows, up_ts, dec_ts)
-        dn_row = find_asof_row(dn_rows, dn_ts, dec_ts)
-        up_view = book_row_to_view(up_row)
-        dn_view = book_row_to_view(dn_row)
+        up_view = reconstruct_book_asof(
+            snaps=up_rows, snap_ts=up_ts, deltas=up_deltas, delta_ts=up_d_ts, target_ts_ns=dec_ts
+        )
+        dn_view = reconstruct_book_asof(
+            snaps=dn_rows, snap_ts=dn_ts, deltas=dn_deltas, delta_ts=dn_d_ts, target_ts_ns=dec_ts
+        )
 
         pit_pt = [r for r in poly_trades_by_slug.get(slug, []) if int(r["recv_ts_ns"]) <= dec_ts]
         feats = extract_pit_features_asof(
@@ -411,8 +548,15 @@ def run_replay_simulation(
 
         # Inject jittered latency around sim_config.latency_ms
         lat_ms = max(1.0, sim_config.latency_ms * rng.uniform(0.85, 1.15))
+        slug_trades = poly_trades_by_slug.get(slug, [])
+        trades_by_out = {
+            outc: [tr for tr in slug_trades if tr.get("outcome") in (outc, None)]
+            for outc in ("Up", "Down")
+        }
         adapter = ReplayAdapter(
             books_by_outcome={"Up": (up_rows, up_ts), "Down": (dn_rows, dn_ts)},
+            deltas_by_outcome={"Up": (up_deltas, up_d_ts), "Down": (dn_deltas, dn_d_ts)},
+            trades_by_outcome=trades_by_out,
             latency_ns=int(lat_ms * 1_000_000),
             fee_multiplier=sim_config.fee_multiplier,
             slippage_multiplier=sim_config.slippage_multiplier,
@@ -470,13 +614,21 @@ def run_replay_simulation(
             risk_config.cooldown_windows,
         )
 
-        # Latency cost = difference between arrival top-of-book and decision-time limit price
-        arrival_ba = exec_res.get("arrival_best_ask")
-        lat_cost_usd = (
-            max(0.0, (float(arrival_ba) - intent.limit_price) * fill.filled_shares)
-            if arrival_ba is not None
-            else 0.0
-        )
+        # Latency cost = adverse move between decision-time limit price and arrival top-of-book
+        if intent.side.upper() == "BUY":
+            arrival_ba = exec_res.get("arrival_best_ask")
+            lat_cost_usd = (
+                max(0.0, (float(arrival_ba) - intent.limit_price) * fill.filled_shares)
+                if arrival_ba is not None
+                else 0.0
+            )
+        else:
+            arrival_bb = exec_res.get("arrival_best_bid")
+            lat_cost_usd = (
+                max(0.0, (intent.limit_price - float(arrival_bb)) * fill.filled_shares)
+                if arrival_bb is not None
+                else 0.0
+            )
 
         decision_logs.append(
             {

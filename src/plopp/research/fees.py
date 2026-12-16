@@ -19,6 +19,7 @@ class FeeSchedule:
     taker_only: bool
     rebate_rate: float
     clob_base_fee: float | None = None
+    fees_enabled: bool = True
 
 
 DEFAULT_FEE_SCHEDULE = FeeSchedule(
@@ -103,7 +104,7 @@ class TimeVersionedFeeEngine:
         Base case: maker pays 0.0 (no rebate assumed unless include_rebate=True for sensitivity).
         Taker pays: shares * rate * p * (1 - p)^exponent * fee_multiplier.
         """
-        if shares <= 0.0 or price <= 0.0 or price >= 1.0:
+        if not schedule.fees_enabled or shares <= 0.0 or price <= 0.0 or price >= 1.0:
             return 0.0
         base_curve = shares * schedule.rate * price * ((1.0 - price) ** schedule.exponent)
         if is_maker:
