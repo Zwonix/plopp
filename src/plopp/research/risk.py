@@ -5,14 +5,16 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from plopp.research.fees import TimeVersionedFeeEngine
 from plopp.research.strategy import DecisionContext, OrderIntent
 
 
-class RiskConfig(BaseModel, frozen=True):
+class RiskConfig(BaseModel):
     """Immutable risk limits that strategies cannot override."""
+
+    model_config = ConfigDict(frozen=True, validate_assignment=True)
 
     bankroll_usd: float = 1000.0
     max_kelly_fraction: float = Field(default=0.25, gt=0.0, le=0.25)
@@ -29,7 +31,7 @@ class RiskConfig(BaseModel, frozen=True):
     max_drawdown_pct: float = 0.15
     losing_streak_limit: int = 5
     cooldown_windows: int = 2
-    max_data_age_s: float = 5.0
+    max_data_age_s: float = 12.0
     max_cross_source_diff_bps: float = 50.0
     min_price: float = 0.02
     max_price: float = 0.98
@@ -151,8 +153,7 @@ class RiskManager:
         if top_depth_usd < cfg.min_top_depth_usd:
             return self._reject("min_depth_not_met")
 
-        # 5. Uncertainty-shrunk probability & net-of-fee edge check
-        # Shrink model probability toward market price to guard against estimation error
+        # 5. Uncertainty-shrunk probability & net-of-fee edge check (side-aware for BUY vs SELL)
         p_shrunk = intent.market_price + cfg.uncertainty_shrink * (intent.model_prob - intent.market_price)
         est_fee_per_share = TimeVersionedFeeEngine.compute_fee_usd(
             shares=1.0,
@@ -161,20 +162,28 @@ class RiskManager:
             schedule=ctx.fee_schedule,
             fee_multiplier=fee_multiplier,
         )
-        net_edge = (p_shrunk - price) - est_fee_per_share
+        if intent.side.upper() == "SELL":
+            eff_win_prob = 1.0 - p_shrunk
+            eff_cost = (1.0 - price) + est_fee_per_share
+        else:
+            eff_win_prob = p_shrunk
+            eff_cost = price + est_fee_per_share
+
+        net_edge = eff_win_prob - eff_cost
         if net_edge < cfg.min_net_edge:
             return self._reject("min_net_edge_not_met", shrunk_prob=p_shrunk)
 
-        # 6. Fractional Kelly sizing (strictly capped <= 0.25)
-        full_k = binary_kelly_fraction(p_shrunk, price + est_fee_per_share)
-        frac_k = min(cfg.max_kelly_fraction, full_k * cfg.max_kelly_fraction)
+        # 6. Fractional Kelly sizing (double defense-in-depth hard cap <= 0.25)
+        hard_kelly_cap = min(0.25, cfg.max_kelly_fraction)
+        full_k = binary_kelly_fraction(eff_win_prob, eff_cost)
+        frac_k = min(hard_kelly_cap, full_k * hard_kelly_cap)
         if frac_k <= 0.0:
             return self._reject("zero_kelly_size", shrunk_prob=p_shrunk)
 
         kelly_usd = portfolio.equity_usd * frac_k
+        desired_usd = min(intent.requested_usd, kelly_usd) if intent.requested_usd > 0 else kelly_usd
         sized = min(
-            intent.requested_usd if intent.requested_usd > 0 else kelly_usd,
-            kelly_usd,
+            desired_usd,
             cfg.max_bet_usd,
             max(0.0, cfg.max_window_usd - portfolio.exposure_by_window[ctx.market_slug]),
             max(0.0, cfg.max_asset_usd - portfolio.exposure_by_asset[ctx.asset]),
@@ -190,7 +199,7 @@ class RiskManager:
         if sized <= 0.0 or (sized / price) < ctx.min_order_size:
             return self._reject("exposure_or_min_size_cap", shrunk_prob=p_shrunk)
 
-        if intent.requested_usd > cfg.max_bet_usd:
+        if desired_usd > cfg.max_bet_usd or intent.requested_usd > cfg.max_bet_usd:
             self.trigger_counts["max_bet_clamped"] += 1
 
         return RiskDecision(

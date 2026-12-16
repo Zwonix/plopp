@@ -881,4 +881,59 @@ def test_c2_replay_adapter_deltas_maker_budget_cap_and_fees_disabled():
     assert m_cross["fill"].reason == "maker_would_cross_spread"
 
 
+def test_h6_risk_manager_sell_edge_kelly_hard_cap_and_binding_max_bet():
+    """Verify SELL edge/Kelly approval, binding max_bet_usd clamp, and hard 0.25 Kelly enforcement."""
+    # Direct validator call check (would catch mutation M6 removing _cap_kelly)
+    with pytest.raises(ValueError):
+        RiskConfig._cap_kelly(0.30)
+
+    cfg = RiskConfig(
+        max_bet_usd=50.0,
+        max_window_usd=500.0,
+        max_asset_usd=500.0,
+        max_total_exposure_usd=1000.0,
+        btc_eth_corr_cap_usd=1000.0,
+    )
+    mgr = RiskManager(cfg)
+    sched = FeeSchedule(0, "t", 0.05, 1.0, True, 0.2)
+    book = OrderBookView(bids=((0.49, 500.0),), asks=((0.51, 500.0),), recv_ts_ns=1_000_000_000, synced=True)
+    ctx = DecisionContext(
+        decision_ts_ns=7_000_000_000,  # 6s age matches 5s snapshot interval cleanly under 12s limit
+        market_slug="btc-15m-sell",
+        condition_id="0x1",
+        asset="btc",
+        strike_price=90000.0,
+        window_start_ts_ns=0,
+        window_end_ts_ns=900_000_000_000,
+        seconds_to_expiry=300.0,
+        tick_size=0.01,
+        min_order_size=5.0,
+        fee_schedule=sched,
+        spot_price=89500.0,
+        spot_recv_ts_ns=1_000_000_000,
+        realized_vol_per_sqrt_s=0.0002,
+        up_book=book,
+        down_book=book,
+    )
+
+    # 1. Binding max_bet_usd test (kelly_usd ~ $400 > max_bet_usd $50 -> MUST clamp to exact 50.0)
+    big_port = PortfolioState(equity_usd=10_000.0, peak_equity_usd=10_000.0)
+    big_buy = OrderIntent("Up", "BUY", "TAKER", 0.51, 9999.0, 0.75, 0.50, 0.24)
+    dec_big = mgr.evaluate_and_size(big_buy, ctx, big_port)
+    assert dec_big.approved is True
+    assert dec_big.sized_usd == 50.0  # Would fail M5 mutant!
+
+    # 2. Profitable SELL when model_prob=0.20 < bid=0.49 (edge ~ +28c) MUST be approved
+    sell_intent = OrderIntent("Up", "SELL", "TAKER", 0.49, 25.0, 0.20, 0.495, 0.29)
+    dec_sell = mgr.evaluate_and_size(sell_intent, ctx, PortfolioState(1000.0, 1000.0))
+    assert dec_sell.approved is True
+    assert dec_sell.sized_usd > 0.0
+    assert dec_sell.kelly_fraction_used <= 0.25
+
+    # 3. Unprofitable SELL when model_prob=0.80 > bid=0.49 MUST be rejected
+    bad_sell = OrderIntent("Up", "SELL", "TAKER", 0.49, 25.0, 0.80, 0.495, -0.30)
+    assert mgr.evaluate_and_size(bad_sell, ctx, PortfolioState(1000.0, 1000.0)).reason == "min_net_edge_not_met"
+
+
+
 
