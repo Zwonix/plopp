@@ -3,507 +3,586 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>PLOPP · Market Observatory</title>
+  <title>PLOPP // Chrono-Desk Observatory</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
-<body class="aura-neutral">
-  <div class="ambient-bg" aria-hidden="true">
-    <div class="ambient-orb orb-a"></div>
-    <div class="ambient-orb orb-b"></div>
-    <div class="ambient-grid"></div>
-  </div>
+<body class="state-neutral">
+  <div class="drafting-plane" aria-hidden="true"></div>
 
-  <!-- AUTH OVERLAY (shown only on 401 when remote token auth is enabled) -->
+  <!-- AUTH GATE (only visible on 401 when dashboard_auth_token is configured) -->
   <div id="auth-modal" class="auth-modal hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
-    <form id="auth-form" class="auth-card glass">
-      <div class="auth-badge">LOCKED OBSERVATORY</div>
+    <form id="auth-form" class="auth-card panel-frame">
+      <div class="auth-eyebrow mono">OBSERVATORY // READ-ONLY ACCESS</div>
       <h2 id="auth-title" data-i18n="auth_title">Autentisering krävs</h2>
       <p class="muted" data-i18n="auth_sub">Ange dashboard-token för att öppna denna läsvy.</p>
       <input id="auth-token-input" type="password" autocomplete="current-password" placeholder="Token..." required>
       <div id="auth-error" class="auth-error hidden" data-i18n="auth_error">Ogiltigt token, försök igen.</div>
-      <button type="submit" class="btn-primary" data-i18n="auth_submit">Lås upp</button>
+      <button type="submit" class="btn-solid" data-i18n="auth_submit">Lås upp</button>
     </form>
   </div>
 
-  <!-- COMMAND DECK TOPBAR -->
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="topbar-brand">
-        <div class="radar-mark" aria-hidden="true">
-          <span class="radar-ring"></span>
-          <span class="brand-dot" id="conn-dot"></span>
-        </div>
-        <div class="brand-copy">
-          <div class="brand-row">
-            <span class="brand-name">PLOPP</span>
-            <span class="brand-sub">OBSERVATORY</span>
+  <!-- UNIFIED INSTRUMENT BEZEL HEADER -->
+  <header class="console-header">
+    <div class="console-inner">
+      <div class="console-left">
+        <a href="#top" class="brand-lockup" aria-label="Plopp Observatory Home">
+          <svg class="brand-emblem" viewBox="0 0 28 28" aria-hidden="true">
+            <rect x="2" y="2" width="24" height="24" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            <line x1="2" y1="14" x2="7" y2="14" stroke="currentColor" stroke-width="1.4"/>
+            <line x1="21" y1="14" x2="26" y2="14" stroke="currentColor" stroke-width="1.4"/>
+            <line x1="14" y1="2" x2="14" y2="7" stroke="currentColor" stroke-width="1.4"/>
+            <line x1="14" y1="21" x2="14" y2="26" stroke="currentColor" stroke-width="1.4"/>
+            <polyline points="7,15 11,15 13,8 15,20 17,13 21,13" fill="none" stroke="var(--accent)" stroke-width="1.75" stroke-linejoin="round"/>
+          </svg>
+          <div class="brand-titles">
+            <div class="brand-line">
+              <span class="brand-word">PLOPP</span>
+              <span class="brand-slash">//</span>
+              <span class="brand-lab">OBSERVATORY</span>
+            </div>
+            <div class="brand-meta mono">
+              <span id="utc-clock">--:--:--.-- UTC</span>
+              <span class="meta-sep">/</span>
+              <span id="top-region-pill">--</span>
+            </div>
           </div>
-          <div class="brand-meta mono">
-            <span id="utc-clock">--:--:-- UTC</span>
-            <span class="sep-dot">·</span>
-            <span id="top-region-pill">--</span>
-          </div>
+        </a>
+
+        <div class="header-badges mono">
+          <span class="stamp stamp-muted" id="mode-pill" data-i18n="readonly_badge">LÄSLÄGE</span>
+          <span class="stamp stamp-live hidden" id="live-stream-pill">
+            <span class="led" id="conn-dot"></span>
+            <span id="sse-pulse-lbl">LIVE</span>
+          </span>
+          <span class="stamp stamp-warn hidden" id="reconnect-pill" data-i18n="reconnecting">Återansluter...</span>
         </div>
-        <span class="pill pill-readonly" id="mode-pill" data-i18n="readonly_badge">LÄSLÄGE</span>
-        <span class="pill pill-pulse hidden" id="live-stream-pill"><i class="ping-dot"></i> LIVE</span>
-        <span class="pill pill-warn hidden" id="reconnect-pill" data-i18n="reconnecting">Återansluter...</span>
       </div>
 
-      <div class="topbar-controls">
-        <div class="seg" role="group" aria-label="View mode">
-          <button class="seg-btn active" id="btn-simple" data-mode="simple" data-i18n="simple">Enkel</button>
-          <button class="seg-btn" id="btn-advanced" data-mode="advanced" data-i18n="advanced">Avancerat</button>
+      <!-- Inline Workspace Tabs (shown in Avancerat mode right inside the bezel) -->
+      <nav id="adv-tabs" class="console-tabs hidden" aria-label="Observatory Views">
+        <button class="tab-item active" data-tab="overview"><span class="tab-num">01</span><span data-i18n="tab_overview">Översikt</span></button>
+        <button class="tab-item" data-tab="arena"><span class="tab-num">02</span><span data-i18n="tab_arena">Orderbok &amp; Sim</span></button>
+        <button class="tab-item" data-tab="telemetry"><span class="tab-num">03</span><span data-i18n="tab_telemetry">Telemetri &amp; Klocka</span></button>
+        <button class="tab-item" data-tab="research"><span class="tab-num">04</span><span data-i18n="tab_research">Forskning</span></button>
+      </nav>
+
+      <div class="console-controls">
+        <div class="rocker" role="group" aria-label="Detail level">
+          <button class="rocker-btn active" id="btn-simple" data-mode="simple" data-i18n="simple">Enkel</button>
+          <button class="rocker-btn" id="btn-advanced" data-mode="advanced" data-i18n="advanced">Avancerat</button>
         </div>
 
-        <button class="btn-pill btn-activity" id="btn-happening" type="button">
-          <span class="activity-dot" aria-hidden="true"></span>
+        <button class="tool-btn tool-stream" id="btn-happening" type="button" title="Visa händelselogg">
+          <span class="stream-dot" aria-hidden="true"></span>
           <span data-i18n="show_happening">Händer just nu</span>
         </button>
 
-        <div class="seg" role="group" aria-label="Language">
-          <button class="seg-btn active" data-lang="sv">SV</button>
-          <button class="seg-btn" data-lang="en">EN</button>
+        <div class="rocker rocker-compact mono" role="group" aria-label="Language">
+          <button class="rocker-btn active" data-lang="sv">SV</button>
+          <button class="rocker-btn" data-lang="en">EN</button>
         </div>
 
-        <button class="btn-icon" id="btn-theme" type="button" title="Byt tema / Toggle theme" aria-label="Toggle theme">&#9790;</button>
-        <button class="btn-icon" id="btn-anim" type="button" title="Pausa animationer / Pause animations" aria-label="Pause animations">&#10074;&#10074;</button>
-        <button class="btn-icon btn-mobile-help" id="btn-mobile-help" type="button" title="Hjälp &amp; Ordlista" aria-label="Hjälp">?</button>
-        <button class="btn-pill" id="btn-export" type="button" data-i18n="export_btn">Exportera</button>
+        <button class="tool-btn tool-sq" id="btn-theme" type="button" title="Växla Nocturne / Arkivpapper [T]" aria-label="Toggle theme">&#9790;</button>
+        <button class="tool-btn tool-sq" id="btn-anim" type="button" title="Pausa animationer [P]" aria-label="Pause animations">&#10074;&#10074;</button>
+        <button class="tool-btn tool-sq mono" id="btn-help" type="button" title="Ordlista &amp; guide [?]" aria-label="Help and glossary">?</button>
+        <button class="tool-btn tool-export" id="btn-export" type="button" data-i18n="export_btn">Spara HTML</button>
       </div>
     </div>
-
-    <!-- ADVANCED WORKSPACE TABS -->
-    <nav id="adv-tabs" class="adv-tabs hidden" aria-label="Workspace sections">
-      <div class="adv-tabs-inner">
-        <button class="tab-btn active" data-tab="overview" data-i18n="tab_overview">Översikt</button>
-        <button class="tab-btn" data-tab="arena" data-i18n="tab_arena">Orderbok &amp; Simulator</button>
-        <button class="tab-btn" data-tab="telemetry" data-i18n="tab_telemetry">Telemetri &amp; Avbrott</button>
-        <button class="tab-btn" data-tab="research" data-i18n="tab_research">Forskning &amp; Mål</button>
-      </div>
-    </nav>
   </header>
 
-  <main class="container">
-    <!-- SKELETON ON FIRST LOAD -->
+  <main id="top" class="deck">
+    <!-- FIRST-PAINT SKELETON -->
     <div id="skeleton-state" class="skeleton-wrap">
-      <div class="skel-caption mono muted" data-i18n="loading_obs">Läser in observatoriets realtidsdata...</div>
-      <div class="skel-bar skel-hero"></div>
-      <div class="skel-grid">
-        <div class="skel-bar skel-card"></div>
-        <div class="skel-bar skel-card"></div>
+      <div class="skel-caption mono muted" data-i18n="loading_obs">Ansluter till observatoriets realtidskanal...</div>
+      <div class="skel-row skel-tall"></div>
+      <div class="skel-split">
+        <div class="skel-row skel-block"></div>
+        <div class="skel-row skel-block"></div>
       </div>
-      <div class="skel-bar skel-wide"></div>
+      <div class="skel-row skel-strip"></div>
     </div>
 
     <!-- FRIENDLY EMPTY STATE -->
-    <div id="empty-state" class="glass empty-banner hidden">
-      <div class="empty-orb" aria-hidden="true">&#9203;</div>
+    <div id="empty-state" class="panel-frame empty-state hidden">
+      <div class="empty-marker mono">INIT // 00</div>
       <div>
         <strong data-i18n="empty_title">Inga data än, recordern startar...</strong>
         <p class="muted" data-i18n="empty_sub">Väntar på att de första marknadsflödena ska sparas.</p>
       </div>
     </div>
 
-    <div id="app-content" class="app-stack hidden">
+    <div id="app-content" class="workspace hidden">
 
       <!-- ================================================================ -->
-      <!-- TAB: OVERVIEW (Shown in Enkel mode & Overview tab in Avancerat) -->
+      <!-- VIEW 01: OVERVIEW                                                 -->
       <!-- ================================================================ -->
       <div class="tab-pane active" data-pane="overview">
-        <!-- 1. HERO STATUS BANNER -->
-        <section id="hero-banner" class="glass hero-banner level-ok" aria-live="polite">
-          <div class="hero-left">
-            <div class="hero-halo" id="hero-halo">
-              <span id="hero-icon" class="hero-icon" aria-hidden="true">&#10003;</span>
+
+        <!-- 1. ARCHITECTURAL SYSTEM HEALTH BAND -->
+        <section id="hero-banner" class="panel-frame health-band level-ok" aria-live="polite">
+          <div class="health-verdict">
+            <div class="status-sigil" id="hero-halo">
+              <span id="hero-icon" class="sigil-glyph mono" aria-hidden="true">&#10003;</span>
             </div>
-            <div class="hero-copy">
-              <div class="hero-kicker">
-                <span class="kicker-dot"></span>
-                <span data-i18n="system_status">SYSTEMSTATUS</span>
+            <div class="verdict-copy">
+              <div class="eyebrow mono">
+                <span class="eyebrow-tag" data-i18n="system_status">SYSTEMSTATUS</span>
+                <span class="eyebrow-sep">·</span>
+                <span id="hero-last-sync">--</span>
               </div>
-              <h1 id="hero-headline" class="hero-title">Allt fungerar</h1>
-              <p id="hero-reason" class="hero-reason">Alla marknadsflöden tar emot data i realtid utan avbrott.</p>
+              <h1 id="hero-headline" class="verdict-title">Allt fungerar</h1>
+              <p id="hero-reason" class="verdict-reason">Alla marknadsflöden tar emot data i realtid utan avbrott.</p>
             </div>
           </div>
 
-          <div class="hero-kpis">
-            <div class="kpi-chip">
-              <span class="kpi-lbl" data-i18n="uptime_24h">Upptid 24h</span>
-              <strong id="hero-uptime" class="kpi-val mono">--%</strong>
+          <div class="health-metrics mono">
+            <div class="metric-cell">
+              <span class="cell-lbl" data-i18n="uptime_24h">UPPTID 24H</span>
+              <strong id="hero-uptime" class="cell-val">--%</strong>
+              <div class="micro-meter"><span id="hero-uptime-bar"></span></div>
             </div>
-            <div class="kpi-chip">
-              <span class="kpi-lbl" data-i18n="since_incident">Senaste problem</span>
-              <strong id="hero-since" class="kpi-val mono">--</strong>
+            <div class="metric-cell">
+              <span class="cell-lbl" data-i18n="since_incident">SENASTE PROBLEM</span>
+              <strong id="hero-since" class="cell-val">--</strong>
+              <span class="cell-hint muted" id="hero-gaps-hint">0 avbrott &gt;5s</span>
             </div>
-            <div class="kpi-chip">
-              <span class="kpi-lbl" data-i18n="quality_lbl">Datakvalitet</span>
-              <strong id="hero-quality" class="kpi-val mono">--%</strong>
+            <div class="metric-cell">
+              <span class="cell-lbl" data-i18n="quality_lbl">DATAKVALITET</span>
+              <strong id="hero-quality" class="cell-val">--%</strong>
+              <span class="cell-hint muted" id="hero-excluded-hint">Amendment 1</span>
+            </div>
+            <div class="metric-cell">
+              <span class="cell-lbl" data-i18n="power_short">MODUL J STYRKA</span>
+              <strong id="hero-power" class="cell-val">0 / 400</strong>
+              <div class="micro-meter"><span id="hero-power-bar"></span></div>
             </div>
           </div>
         </section>
 
-        <!-- 2. LIVE BITCOIN ARENA ("Just nu" + Interactive Trajectory Chart) -->
-        <section class="glass arena-hero">
-          <div class="sec-head">
-            <div>
-              <div class="sec-title-row">
-                <span class="live-chip"><i class="live-chip-dot"></i><span data-i18n="live_window_chip">AKTIVT FÖNSTER</span></span>
-                <h2 data-i18n="just_now_title">Bitcoin 15-minutersmarknad</h2>
+        <!-- 2. LIVE 15M MARKET WORKBENCH -->
+        <section class="panel-frame workbench">
+          <div class="corner-mark tl" aria-hidden="true"></div>
+          <div class="corner-mark tr" aria-hidden="true"></div>
+
+          <!-- Top Header + Phase Rail -->
+          <div class="bench-head">
+            <div class="bench-title-group">
+              <div class="eyebrow mono">
+                <span class="live-chip"><i class="led"></i><span data-i18n="live_window_chip">AKTIVT 15M-FÖNSTER</span></span>
+                <span id="live-slug-pill" class="slug-code">--</span>
+                <span id="twap-zone-flag" class="stamp stamp-amber hidden" data-i18n="twap_zone_badge">CHAINLINK 60s TWAP-ZON</span>
               </div>
-              <p class="sec-sub" data-i18n="up_down_explain">"Up" betyder att BTC-priset slutar högre (eller lika) vid fönstrets slut än vid start.</p>
+              <div class="bench-heading-row">
+                <h2 data-i18n="just_now_title">Bitcoin 15-minutersmarknad</h2>
+                <span id="live-verdict-pill" class="verdict-tag mono">--</span>
+              </div>
+              <p class="bench-sub" data-i18n="up_down_explain">"Up" betyder att slutpriset (Chainlink 60s TWAP) är lika med eller högre än startpriset.</p>
             </div>
-            <div class="arena-pills">
-              <span id="live-verdict-pill" class="pill pill-info">--</span>
-              <span id="live-slug-pill" class="pill pill-muted mono">--</span>
+
+            <!-- Window Phase Timeline Rail -->
+            <div class="phase-rail-box">
+              <div class="phase-labels mono">
+                <span>00:00 <em data-i18n="phase_start">Start låst</em></span>
+                <span id="phase-pct-lbl" class="phase-cur">--%</span>
+                <span class="twap-lbl">14:00–15:00 <button class="term term-inline" data-term="oracle" type="button">TWAP</button></span>
+              </div>
+              <div class="phase-track">
+                <div class="phase-twap-band" title="Chainlink 60s TWAP settlement window"></div>
+                <div id="phase-fill" class="phase-fill" style="width: 0%"></div>
+                <div id="phase-needle" class="phase-needle" style="left: 0%"></div>
+              </div>
             </div>
           </div>
 
-          <div class="arena-grid">
-            <!-- Left: Countdown Halo + Price Comparison + Battle Gauge -->
-            <div class="arena-telemetry">
-              <div class="arena-top-split">
-                <div class="countdown-box">
-                  <svg class="cd-svg" viewBox="0 0 110 110">
-                    <circle class="cd-glow-track" cx="55" cy="55" r="46"></circle>
-                    <circle class="prog-track" cx="55" cy="55" r="46"></circle>
-                    <circle id="cd-ring-fill" class="cd-fill" cx="55" cy="55" r="46" stroke-dasharray="289.03" stroke-dashoffset="0"></circle>
+          <!-- Split Telemetry + Oscilloscope Stage -->
+          <div class="bench-body">
+            <!-- Left Telemetry Stack -->
+            <div class="bench-left">
+              <!-- Chronometer + Spot vs Strike -->
+              <div class="chrono-spot-row">
+                <div class="chrono-gauge" aria-label="Window countdown">
+                  <svg class="chrono-svg" viewBox="0 0 120 120">
+                    <g id="chrono-ticks" class="chrono-ticks"></g>
+                    <circle class="chrono-track" cx="60" cy="60" r="45"></circle>
+                    <circle id="cd-ring-fill" class="chrono-arc" cx="60" cy="60" r="45" stroke-dasharray="282.74" stroke-dashoffset="0"></circle>
                   </svg>
-                  <div class="cd-center">
-                    <strong id="cd-text" class="mono">--:--</strong>
+                  <div class="chrono-readout mono">
+                    <strong id="cd-text">--:--</strong>
                     <span data-i18n="time_left">kvar</span>
                   </div>
                 </div>
 
-                <div class="price-trio">
-                  <div class="stat-box">
-                    <span class="stat-box-lbl" data-i18n="price_to_beat">Pris att slå</span>
-                    <strong id="now-strike" class="stat-box-val mono">--</strong>
-                  </div>
-                  <div class="stat-box stat-box-live">
-                    <span class="stat-box-lbl" data-i18n="current_btc">Aktuellt BTC-pris</span>
-                    <div class="val-arrow-row">
-                      <strong id="now-btc" class="stat-box-val mono">--</strong>
+                <div class="spot-ledger">
+                  <div class="spot-row-main">
+                    <span class="ledger-lbl" data-i18n="current_btc">AKTUELLT BTC-PRIS (SPOT)</span>
+                    <div class="spot-val-row mono">
+                      <strong id="now-btc" class="spot-hero">--</strong>
                       <span id="now-btc-arrow" class="tick-arrow"></span>
                     </div>
                   </div>
-                  <div class="stat-box">
-                    <span class="stat-box-lbl" data-i18n="diff_lbl">Skillnad mot mål</span>
-                    <strong id="now-basis" class="stat-box-val mono">--</strong>
+                  <div class="spot-split mono">
+                    <div class="split-kv">
+                      <span class="ledger-lbl" data-i18n="price_to_beat">MÅLPRIS (START)</span>
+                      <strong id="now-strike" class="kv-val">--</strong>
+                    </div>
+                    <div class="split-kv">
+                      <span class="ledger-lbl" data-i18n="diff_lbl">AVSTÅND / BASIS</span>
+                      <strong id="now-basis" class="kv-val">--</strong>
+                    </div>
                   </div>
                 </div>
               </div>
 
-              <!-- Tactile Up / Down Battle Gauge -->
-              <div class="battle-card">
-                <div class="battle-head mono">
-                  <div class="battle-side">
-                    <span class="odds-badge odds-up">&#9650; UP</span>
-                    <strong id="now-up-pct" class="odds-big text-up">--%</strong>
+              <!-- Tug-of-war Implied Odds + Real Bid/Ask Split -->
+              <div class="odds-console">
+                <div class="odds-header mono">
+                  <div class="odds-col">
+                    <span class="odds-side text-up">&#9650; UP</span>
+                    <strong id="now-up-pct" class="odds-num text-up">--%</strong>
+                    <span id="now-up-ba" class="odds-ba muted">-- / --</span>
                   </div>
-                  <div class="battle-mid-info">
-                    <span class="term" data-term="spread" id="now-spread-pill">Spread: --</span>
-                    <span id="now-fee-pill" class="muted">--</span>
+                  <div class="odds-center">
+                    <button class="term term-link mono" data-term="spread" id="now-spread-pill" type="button">Spread: --</button>
+                    <span id="now-overround-pill" class="odds-overround muted">Sum asks: --</span>
+                    <span id="now-fee-pill" class="odds-fee muted">--</span>
                   </div>
-                  <div class="battle-side right">
-                    <span class="odds-badge odds-down">DOWN &#9660;</span>
-                    <strong id="now-down-pct" class="odds-big text-down">--%</strong>
+                  <div class="odds-col right">
+                    <span class="odds-side text-down">DOWN &#9660;</span>
+                    <strong id="now-down-pct" class="odds-num text-down">--%</strong>
+                    <span id="now-down-ba" class="odds-ba muted">-- / --</span>
                   </div>
                 </div>
-                <div class="battle-track" role="img" aria-label="Implied Up vs Down probability">
-                  <div id="gauge-up" class="gauge-up" style="width: 50%"></div>
-                  <div id="gauge-down" class="gauge-down" style="width: 50%"></div>
-                  <div id="gauge-pin" class="gauge-pin" style="left: 50%"></div>
+
+                <div class="razor-gauge" role="img" aria-label="Market implied probability UP vs DOWN">
+                  <div id="gauge-up" class="razor-up" style="width:50%"></div>
+                  <div id="gauge-down" class="razor-down" style="width:50%"></div>
+                  <div id="gauge-pin" class="razor-pin" style="left:50%"></div>
                 </div>
               </div>
             </div>
 
-            <!-- Right: Dual-Axis Live Trajectory Chart -->
-            <div class="arena-chart-panel">
-              <div class="chart-panel-head">
-                <strong data-i18n="traj_title">BTC-rörelse &amp; marknadens Up-chans</strong>
-                <div class="chart-legend mono">
-                  <span><i class="dot dot-btc"></i>BTC</span>
-                  <span><i class="dot dot-strike"></i><em data-i18n="leg_strike">Målpris</em></span>
-                  <span><i class="dot dot-up"></i>UP %</span>
+            <!-- Right Main Stage: Dual-Axis Interactive Chart -->
+            <div class="bench-chart-stage">
+              <div class="stage-bar">
+                <div class="stage-title">
+                  <strong data-i18n="traj_title">Prisrörelse &amp; marknadens sannolikhet</strong>
+                  <span id="chart-crosshair-readout" class="crosshair-readout mono muted" data-i18n="crosshair_hint">Hovra över grafen för exakta värden</span>
+                </div>
+                <div class="stage-legend mono">
+                  <span><i class="swatch sw-btc"></i>BTC ($)</span>
+                  <span><i class="swatch sw-strike"></i><em data-i18n="leg_strike">Målpris</em></span>
+                  <span><i class="swatch sw-up"></i>UP %</span>
                 </div>
               </div>
-              <div class="chart-box chart-arena">
+              <div class="chart-arena-wrap">
                 <canvas id="chart-live-arena"></canvas>
               </div>
             </div>
           </div>
+
+          <!-- Bottom Recent Windows Strip (Real SQLite outcomes history!) -->
+          <div class="recent-strip-wrap">
+            <div class="recent-strip-head mono">
+              <span data-i18n="recent_windows_lbl">SENASTE 15M-RUNDOR (KLICKA FÖR DETALJER)</span>
+              <span id="recent-win-detail" class="muted">--</span>
+            </div>
+            <div id="recent-windows-strip" class="recent-windows-strip mono"></div>
+          </div>
         </section>
 
-        <!-- 3. 28-DAY HOLDOUT MISSION STRIP -->
-        <section class="glass progress-section">
-          <div class="progress-layout">
-            <div class="progress-ring-box">
-              <svg class="prog-svg" viewBox="0 0 120 120">
-                <defs>
-                  <linearGradient id="progGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stop-color="#38bdf8"></stop>
-                    <stop offset="100%" stop-color="#10b981"></stop>
-                  </linearGradient>
-                </defs>
-                <circle class="prog-track" cx="60" cy="60" r="50"></circle>
-                <circle id="prog-ring-fill" class="prog-fill" cx="60" cy="60" r="50" stroke="url(#progGrad)" stroke-dasharray="314.16" stroke-dashoffset="314.16"></circle>
-              </svg>
-              <div class="prog-center">
-                <strong id="prog-days" class="mono">0 / 28</strong>
-                <span data-i18n="days_unit">dagar</span>
+        <!-- 3. 28-DAY HOLDOUT MISSION LEDGER -->
+        <section class="panel-frame mission-band">
+          <div class="mission-head">
+            <div class="mission-title-area">
+              <div class="eyebrow mono">AMENDMENT 1 &amp; 3 // FORWARD STUDY SCHEDULE</div>
+              <h2 data-i18n="recording_goal">Inspelningsmål (minst 21 dagar, mål 28)</h2>
+              <p class="muted" id="prog-subtitle" data-i18n="mission_sub">Klicka eller hovra över valfritt dygn. Efter 75%-gränsen låses orörd holdout-data.</p>
+            </div>
+            <div class="mission-readout mono">
+              <div class="mission-fraction"><strong id="prog-days">0 / 28</strong><span data-i18n="days_unit">dagar</span></div>
+              <div class="mission-legend">
+                <span><i class="cell-dot is-complete"></i><em data-i18n="leg_complete">Komplett</em></span>
+                <span><i class="cell-dot is-partial"></i><em data-i18n="leg_partial">Pågående</em></span>
+                <span><i class="cell-dot is-gaps"></i><em data-i18n="leg_gaps">Luckor</em></span>
               </div>
             </div>
+          </div>
 
-            <div class="calendar-area">
-              <div class="sec-head">
-                <div>
-                  <h2 data-i18n="recording_goal">Inspelningsmål (minst 21 dagar, mål 28)</h2>
-                  <p class="sec-sub" id="prog-subtitle">Hovra över valfri dag för detaljer. Efter 75%-gränsen hålls datan helt orörd.</p>
+          <div class="punch-wrap">
+            <div id="calendar-strip" class="punch-grid mono"></div>
+            <div id="holdout-marker" class="holdout-line">
+              <span class="holdout-tag mono" data-i18n="holdout_flag">75% · ORÖRD HOLDOUT</span>
+            </div>
+          </div>
+
+          <div id="cal-hover-readout" class="cal-inspector mono muted"></div>
+        </section>
+
+        <!-- 4. DATA FEEDS & COLLECTED LEDGER SPLIT -->
+        <div class="lower-duo">
+          <section class="panel-frame feeds-panel">
+            <div class="panel-head">
+              <div>
+                <h2 data-i18n="feeds_title">Datakällor &amp; realtidspuls</h2>
+                <p class="muted" data-i18n="feeds_sub">Pulsen följer faktiska paket in. Klicka på understrukna termer för förklaring.</p>
+              </div>
+              <span class="stamp stamp-muted mono" id="feeds-summary-pill">7 källor</span>
+            </div>
+            <div id="feed-health-grid" class="feeds-rack"></div>
+          </section>
+
+          <section class="panel-frame ledger-panel">
+            <div class="panel-head">
+              <div>
+                <h2 data-i18n="collected_title">Insamlat &amp; statistisk styrka</h2>
+                <p class="muted" data-i18n="collected_sub">Mekanisk kvalitetskontroll enligt förregistreringen.</p>
+              </div>
+              <span id="quality-score-badge" class="stamp stamp-ok mono">Kvalitet: --%</span>
+            </div>
+
+            <div class="ledger-kpis mono">
+              <div class="lkpi"><span data-i18n="cnt_markets">15m fönster</span><strong id="cnt-markets">0</strong></div>
+              <div class="lkpi"><span data-i18n="cnt_resolved">Avgjorda</span><strong id="cnt-resolved">0</strong></div>
+              <div class="lkpi"><span data-i18n="cnt_book_updates">Bok-uppdateringar</span><strong id="cnt-updates">0</strong></div>
+              <div class="lkpi"><span data-i18n="cnt_trades">Avslut i buffert</span><strong id="cnt-trades">0</strong></div>
+            </div>
+
+            <div class="ledger-bars">
+              <div class="bar-block">
+                <div class="bar-block-head mono">
+                  <span data-i18n="outcomes_tally">Utfall (Up vs Down)</span>
+                  <strong id="outcomes-ratio">-- / --</strong>
                 </div>
-                <div class="cal-legend">
-                  <span><i class="sq sq-complete"></i><em data-i18n="leg_complete">Komplett</em></span>
-                  <span><i class="sq sq-partial"></i><em data-i18n="leg_partial">Pågående</em></span>
-                  <span><i class="sq sq-gaps"></i><em data-i18n="leg_gaps">Luckor</em></span>
+                <div class="razor-gauge razor-slim">
+                  <div id="out-up-bar" class="razor-up" style="width:50%"></div>
+                  <div id="out-down-bar" class="razor-down" style="width:50%"></div>
                 </div>
               </div>
 
-              <div class="cal-strip-wrap">
-                <div id="calendar-strip" class="cal-strip"></div>
-                <div id="holdout-marker" class="holdout-marker">
-                  <span class="holdout-flag" data-i18n="holdout_flag">75% gräns · Orörd holdout</span>
+              <div class="bar-block">
+                <div class="bar-block-head mono">
+                  <span><em data-i18n="power_title">Statistisk styrka (Module J)</em> <button class="term term-inline" data-term="power" type="button">[?]</button></span>
+                  <strong id="power-ratio">0 / 400</strong>
                 </div>
-              </div>
-              <div id="cal-hover-readout" class="cal-hover-readout mono muted"></div>
-            </div>
-          </div>
-        </section>
-
-        <!-- 4. FEED HEALTH CONSTELLATION (7 SOURCES) -->
-        <section class="glass">
-          <div class="sec-head">
-            <div>
-              <h2 data-i18n="feeds_title">Datakällor &amp; hälsa</h2>
-              <p class="sec-sub" data-i18n="feeds_sub">Pulsen visar inkommande meddelanden i realtid. Hovra eller klicka på termer med streckad underlinje.</p>
-            </div>
-            <span class="pill pill-info mono" id="feeds-summary-pill">7 källor</span>
-          </div>
-          <div id="feed-health-grid" class="feed-grid"></div>
-        </section>
-
-        <!-- 5. COLLECTED SO FAR & STATISTICAL POWER -->
-        <section class="glass collected-section">
-          <div class="sec-head">
-            <div>
-              <h2 data-i18n="collected_title">Insamlat hittills</h2>
-              <p class="sec-sub" data-i18n="collected_sub">Sammanställning av inspelade fönster och mekanisk kvalitet enligt Amendment 1.</p>
-            </div>
-            <span id="quality-score-badge" class="pill pill-ok mono">Datakvalitet: --%</span>
-          </div>
-
-          <div class="counters-grid mono">
-            <div class="counter-tile"><span data-i18n="cnt_markets">15m marknader</span><strong id="cnt-markets">0</strong></div>
-            <div class="counter-tile"><span data-i18n="cnt_resolved">Avgjorda utfall</span><strong id="cnt-resolved">0</strong></div>
-            <div class="counter-tile"><span data-i18n="cnt_book_updates">Orderboksuppdateringar</span><strong id="cnt-updates">0</strong></div>
-            <div class="counter-tile"><span data-i18n="cnt_trades">Avslut i buffert</span><strong id="cnt-trades">0</strong></div>
-          </div>
-
-          <div class="collected-bars">
-            <div class="subcard">
-              <div class="subcard-head">
-                <strong data-i18n="outcomes_tally">Utfall hittills (Up vs Down)</strong>
-                <span id="outcomes-ratio" class="mono muted">-- / --</span>
-              </div>
-              <div class="bar-track bar-dual">
-                <div id="out-up-bar" class="bar-up" style="width: 50%"></div>
-                <div id="out-down-bar" class="bar-down" style="width: 50%"></div>
+                <div class="progress-rail"><div id="power-bar-fill" class="progress-bar-fill"></div></div>
+                <p id="power-caption" class="muted micro-copy">Du har 0 av ca 400 oberoende fönster som behövs.</p>
               </div>
             </div>
 
-            <div class="subcard">
-              <div class="subcard-head">
-                <strong><span data-i18n="power_title">Statistisk styrka (Module J)</span> <button class="term-btn term" data-term="power" type="button">?</button></strong>
-                <span id="power-ratio" class="mono muted">0 / 400</span>
-              </div>
-              <div class="bar-track"><div id="power-bar-fill" class="bar-fill"></div></div>
-              <p id="power-caption" class="sec-sub">Du har 0 av ca 400 oberoende marknader som behövs.</p>
+            <div class="caution-strip">
+              <span class="caution-tag mono">OBS</span>
+              <span data-i18n="honest_disclaimer">Tidiga siffror är INTE bevis på en edge. Slutsatser dras först efter avslutad inspelning och ett enda test på orörd holdout-data.</span>
             </div>
-          </div>
-
-          <div class="honest-note">
-            <span aria-hidden="true">&#9432;</span>
-            <span data-i18n="honest_disclaimer">Tidiga siffror är INTE bevis på en edge. Slutsatser dras först efter avslutad inspelning och ett enda test på orörd holdout-data.</span>
-          </div>
-        </section>
+          </section>
+        </div>
       </div>
 
       <!-- ================================================================ -->
-      <!-- TAB: ARENA & ORDERBOOK SIMULATOR (Avancerat Tab 2)               -->
+      <!-- VIEW 02: ORDERBOOK, BOOK-WALK SIMULATOR & TAPE                    -->
       <!-- ================================================================ -->
       <div class="tab-pane hidden" data-pane="arena">
-        <!-- Interactive Order Size Cost & Slippage Explorer -->
-        <section class="glass sim-explorer">
-          <div class="sec-head">
+        <section class="panel-frame sim-workbench">
+          <div class="panel-head">
             <div>
-              <h2><span data-i18n="sim_title">Interaktiv kostnads- &amp; djupkalkylator</span> <button class="term-btn term" data-term="spread" type="button">?</button></h2>
-              <p class="sec-sub" data-i18n="sim_sub">Simulerar vad som händer om du köper "UP" direkt i den riktiga orderboken just nu (inklusive avgift).</p>
+              <div class="eyebrow mono">EXECUTION REALITY CHECK // WALKING THE LIVE BOOK</div>
+              <h2><span data-i18n="sim_title">Interaktiv kostnads-, glidnings- &amp; latenskalkylator</span> <button class="term term-inline" data-term="spread" type="button">[?]</button></h2>
+              <p class="muted" data-i18n="sim_sub">Simulerar exakt vad ett marknadsköp kostar i den riktiga orderboken just nu inklusive kurvavgift och prisglidning.</p>
             </div>
-            <div class="sim-presets" id="sim-presets">
-              <button class="chip-btn" data-usd="25">$25</button>
-              <button class="chip-btn active" data-usd="100">$100</button>
-              <button class="chip-btn" data-usd="250">$250</button>
-              <button class="chip-btn" data-usd="500">$500</button>
-              <button class="chip-btn" data-usd="1000">$1 000</button>
+            <div class="sim-toolbar">
+              <div class="rocker" role="group" aria-label="Contract side">
+                <button class="rocker-btn active" id="sim-side-up" data-sim-side="Up" data-i18n="sim_buy_up">Köp UP</button>
+                <button class="rocker-btn" id="sim-side-down" data-sim-side="Down" data-i18n="sim_buy_down">Köp DOWN</button>
+              </div>
+              <div class="sim-presets mono" id="sim-presets">
+                <button class="chip-btn" data-usd="25">$25</button>
+                <button class="chip-btn active" data-usd="100">$100</button>
+                <button class="chip-btn" data-usd="250">$250</button>
+                <button class="chip-btn" data-usd="500">$500</button>
+                <button class="chip-btn" data-usd="1000">$1k</button>
+              </div>
             </div>
           </div>
 
-          <div class="sim-slider-row">
-            <label for="sim-size-range" class="mono" data-i18n="sim_order_size">Orderstorlek:</label>
-            <input id="sim-size-range" type="range" min="10" max="2000" step="10" value="100">
-            <strong id="sim-size-val" class="mono sim-size-pill">$100</strong>
+          <div class="sim-controls-band">
+            <div class="slider-group">
+              <label for="sim-size-range" class="mono" data-i18n="sim_order_size">INSATS / ORDERSTORLEK</label>
+              <input id="sim-size-range" type="range" min="10" max="2000" step="10" value="100">
+              <strong id="sim-size-val" class="mono size-readout">$100</strong>
+            </div>
+            <div class="latency-context mono">
+              <span class="muted" data-i18n="sim_rtt_note">Din VPS-latens (Polymarket CLOB):</span>
+              <strong id="sim-rtt-badge">--</strong>
+            </div>
           </div>
 
-          <div class="sim-results-grid mono">
-            <div class="sim-tile"><span data-i18n="sim_avg_fill">Snittpris (book walk)</span><strong id="sim-avg-px">--</strong></div>
-            <div class="sim-tile"><span data-i18n="sim_slip">Prisglidning (slippage)</span><strong id="sim-slippage">--</strong></div>
-            <div class="sim-tile"><span data-i18n="sim_fee">Taker-avgift</span><strong id="sim-fee">--</strong></div>
-            <div class="sim-tile sim-tile-accent"><span data-i18n="sim_breakeven">Krävd vinstchans</span><strong id="sim-breakeven">--</strong></div>
+          <div class="sim-metrics-strip mono">
+            <div class="sim-cell"><span data-i18n="sim_avg_fill">SNITTPRIS (BOOK WALK)</span><strong id="sim-avg-px">--</strong><em id="sim-levels-used" class="muted">--</em></div>
+            <div class="sim-cell"><span data-i18n="sim_slip">PRISGLIDNING (SLIPPAGE)</span><strong id="sim-slippage">--</strong><em id="sim-slip-pct" class="muted">--</em></div>
+            <div class="sim-cell"><span data-i18n="sim_fee">TAKER-AVGIFT</span><strong id="sim-fee">--</strong><em class="muted" id="sim-fee-mode">Polymarket curve</em></div>
+            <div class="sim-cell sim-cell-focus"><span data-i18n="sim_breakeven">KRÄVD VINSTCHANS</span><strong id="sim-breakeven">--</strong><em id="sim-depth-avail" class="muted">--</em></div>
           </div>
-          <p id="sim-plain-verdict" class="sim-verdict"></p>
+
+          <!-- Cost Decomposition Bar -->
+          <div class="cost-decomp">
+            <div class="decomp-head mono">
+              <span data-i18n="sim_decomp_lbl">KOSTNADSFÖRDELNING AV ORDER</span>
+              <span id="sim-plain-verdict">--</span>
+            </div>
+            <div class="decomp-bar">
+              <div id="decomp-fair" class="decomp-fair" style="width:94%"></div>
+              <div id="decomp-slip" class="decomp-slip" style="width:2%"></div>
+              <div id="decomp-fee" class="decomp-fee" style="width:4%"></div>
+            </div>
+            <div class="decomp-legend mono muted">
+              <span><i class="swatch sw-fair"></i><em data-i18n="leg_fair">Baspris</em></span>
+              <span><i class="swatch sw-slip"></i><em data-i18n="leg_slip">Prisglidning</em></span>
+              <span><i class="swatch sw-fee"></i><em data-i18n="leg_fee">Avgift</em></span>
+            </div>
+          </div>
         </section>
 
-        <!-- Dual Cumulative Depth Charts -->
-        <section class="glass">
-          <div class="sec-head">
+        <!-- Cumulative Depth Curves -->
+        <section class="panel-frame">
+          <div class="panel-head">
             <div>
-              <h2><span data-i18n="ob_title">Live orderbok (kumulativt djup)</span> <button class="term-btn term" data-term="orderbook" type="button">?</button></h2>
-              <p class="sec-sub" data-i18n="ob_tip">Så här mycket kan du köpa eller sälja vid varje prisnivå.</p>
+              <h2><span data-i18n="ob_title">Kumulativt orderboksdjup</span> <button class="term term-inline" data-term="orderbook" type="button">[?]</button></h2>
+              <p class="muted" data-i18n="ob_tip">Visar total volym vid varje prissteg — branta väggar minskar glidning.</p>
             </div>
-            <span id="ob-spread-badge" class="pill pill-info mono">Spread: --</span>
+            <span id="ob-spread-badge" class="stamp stamp-muted mono">Spread: --</span>
           </div>
 
-          <div class="ob-charts-grid">
-            <div class="subcard">
-              <div class="subcard-head">
-                <strong data-i18n="poly_ob_lbl">Polymarket (Up-kontrakt)</strong>
-                <span id="poly-ob-mid" class="mono muted">Mid: --</span>
+          <div class="depth-duo">
+            <div class="depth-box">
+              <div class="depth-box-head mono">
+                <strong id="poly-ob-title" data-i18n="poly_ob_lbl">Polymarket (aktivt kontrakt)</strong>
+                <span id="poly-ob-mid" class="muted">Mid: --</span>
               </div>
-              <div class="chart-box chart-ob"><canvas id="chart-ob-poly"></canvas></div>
+              <div class="chart-ob-wrap"><canvas id="chart-ob-poly"></canvas></div>
             </div>
-            <div class="subcard">
-              <div class="subcard-head">
+            <div class="depth-box">
+              <div class="depth-box-head mono">
                 <strong data-i18n="bin_ob_lbl">Binance Spot (BTCUSDT)</strong>
-                <span id="bin-ob-mid" class="mono muted">Mid: --</span>
+                <span id="bin-ob-mid" class="muted">Mid: --</span>
               </div>
-              <div class="chart-box chart-ob"><canvas id="chart-ob-bin"></canvas></div>
+              <div class="chart-ob-wrap"><canvas id="chart-ob-bin"></canvas></div>
             </div>
           </div>
         </section>
 
-        <!-- Live Heatmap Orderbook Ladder + Live Trade Tape -->
-        <section class="ladder-tape-grid">
-          <div class="glass">
-            <div class="sec-head">
+        <!-- Top-8 Depth Ladder + Live Trade Tape -->
+        <div class="lower-duo">
+          <section class="panel-frame">
+            <div class="panel-head">
               <div>
-                <h2 data-i18n="ladder_title">Polymarket Orderboksstege (Topp 8 nivåer)</h2>
-                <p class="sec-sub" data-i18n="ladder_sub">Visar antal kontrakt på bästa köp- och säljbud.</p>
+                <h2 data-i18n="ladder_title">Orderboksstege (Topp nivåer)</h2>
+                <p class="muted" data-i18n="ladder_sub">Kontraktvolym och dollar-djup på köp- och säljsida.</p>
               </div>
+              <span class="mono muted" id="ladder-side-lbl">UP</span>
             </div>
             <div id="ob-ladder" class="ob-ladder mono"></div>
-          </div>
+          </section>
 
-          <div class="glass">
-            <div class="sec-head">
+          <section class="panel-frame">
+            <div class="panel-head">
               <div>
                 <h2 data-i18n="tape_title">Live-avslut (Senaste affärer)</h2>
-                <p class="sec-sub" data-i18n="tape_sub">Strömmade avslut från Polymarket &amp; Binance.</p>
+                <p class="muted" data-i18n="tape_sub">Strömmade avslut över Polymarket och Binance.</p>
               </div>
             </div>
             <div id="trade-tape" class="trade-tape mono"></div>
-          </div>
-        </section>
+          </section>
+        </div>
       </div>
 
       <!-- ================================================================ -->
-      <!-- TAB: TELEMETRY & INCIDENTS (Avancerat Tab 3)                     -->
+      <!-- VIEW 03: TELEMETRY, NTP CLOCK TRACE & INCIDENTS                   -->
       <!-- ================================================================ -->
       <div class="tab-pane hidden" data-pane="telemetry">
-        <!-- Speed & NTP Clock Dial -->
-        <section class="glass">
-          <div class="sec-head">
-            <div>
-              <h2><span data-i18n="timing_title">Hastighet &amp; tidssynk</span> <button class="term-btn term" data-term="rtt" type="button">?</button></h2>
-              <p class="sec-sub" data-i18n="timing_why">Mäter hur snabbt vår server når börserna — avgör om prisändringar hinner utnyttjas innan andra reagerar.</p>
-            </div>
-            <span id="timing-region-pill" class="pill pill-info mono">Region: --</span>
-          </div>
-
-          <div class="timing-grid">
-            <div id="latency-cards" class="latency-cards"></div>
-            <div class="subcard clock-dial-card">
-              <div class="subcard-head">
-                <strong data-i18n="clock_dial_title">Klockavvikelse (NTP)</strong>
-                <span id="clock-drift-badge" class="pill mono">-- ms</span>
+        <div class="telemetry-duo">
+          <!-- Latency Benchmarks -->
+          <section class="panel-frame">
+            <div class="panel-head">
+              <div>
+                <h2><span data-i18n="timing_title">Nätverkslatens (RTT) per börs</span> <button class="term term-inline" data-term="rtt" type="button">[?]</button></h2>
+                <p class="muted" data-i18n="timing_why">Avgör om prisförändringar hinner nås före snabbare aktörer.</p>
               </div>
-              <div class="dial-wrap">
-                <svg class="dial-svg" viewBox="0 0 200 118">
-                  <path d="M 20 102 A 80 80 0 0 1 180 102" fill="none" stroke="var(--err-bg)" stroke-width="14" stroke-linecap="round"></path>
-                  <path d="M 32 62 A 80 80 0 0 1 168 62" fill="none" stroke="var(--warn-bg)" stroke-width="14"></path>
-                  <path d="M 55 36 A 80 80 0 0 1 145 36" fill="none" stroke="rgba(16,185,129,0.55)" stroke-width="14"></path>
-                  <line id="dial-needle" x1="100" y1="102" x2="100" y2="28" stroke="var(--accent)" stroke-width="3.5" stroke-linecap="round"></line>
-                  <circle cx="100" cy="102" r="7" fill="var(--accent)"></circle>
+              <span id="timing-region-pill" class="stamp stamp-muted mono">--</span>
+            </div>
+            <div id="latency-cards" class="latency-rack"></div>
+          </section>
+
+          <!-- Analog NTP Gauge + Drift Trace -->
+          <section class="panel-frame">
+            <div class="panel-head">
+              <div>
+                <h2 data-i18n="clock_dial_title">Klockavvikelse (NTP / w32tm)</h2>
+                <p class="muted" data-i18n="clock_sub">Fönster med klockfel &gt;100 ms exkluderas mekaniskt.</p>
+              </div>
+              <span id="clock-drift-badge" class="stamp stamp-muted mono">-- ms</span>
+            </div>
+
+            <div class="clock-bench">
+              <div class="dial-stage">
+                <svg class="dial-svg" viewBox="0 0 220 124">
+                  <path d="M 22 108 A 88 88 0 0 1 198 108" fill="none" stroke="rgba(239,68,68,0.28)" stroke-width="12" stroke-linecap="butt"></path>
+                  <path d="M 38 62 A 88 88 0 0 1 182 62" fill="none" stroke="rgba(230,159,42,0.34)" stroke-width="12"></path>
+                  <path d="M 65 31 A 88 88 0 0 1 155 31" fill="none" stroke="rgba(16,214,133,0.45)" stroke-width="12"></path>
+                  <line id="dial-needle" x1="110" y1="108" x2="110" y2="28" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"></line>
+                  <circle cx="110" cy="108" r="6" fill="var(--accent)"></circle>
                 </svg>
-                <div class="dial-scale mono"><span>-100 ms</span><span data-i18n="safe_zone">Säker zon (&plusmn;50ms)</span><span>+100 ms</span></div>
-                <div id="clock-stats-row" class="clock-stats-row mono"></div>
+                <div class="dial-scale mono"><span>-100ms</span><span data-i18n="safe_zone">Säker zon ±50ms</span><span>+100ms</span></div>
               </div>
+              <div id="clock-stats-row" class="clock-meta mono"></div>
             </div>
-          </div>
-        </section>
 
-        <!-- Gaps & Incident Radar -->
-        <section class="glass">
-          <div class="sec-head">
-            <div>
-              <h2><span data-i18n="incidents_title">Luckor &amp; avbrottsradar</span> <button class="term-btn term" data-term="sequence_gap" type="button">?</button></h2>
-              <p class="sec-sub" data-i18n="incidents_sub">Klicka på en markering i tidslinjen för att se vad som hände och hur det åtgärdades.</p>
+            <div class="chart-clock-wrap">
+              <canvas id="chart-clock-history"></canvas>
             </div>
-            <div class="seg" id="inc-window-seg">
-              <button class="seg-btn active" data-win="24h">24h</button>
-              <button class="seg-btn" data-win="7d">7d</button>
+          </section>
+        </div>
+
+        <!-- Incident & Gap Radar -->
+        <section class="panel-frame">
+          <div class="panel-head">
+            <div>
+              <h2><span data-i18n="incidents_title">Luckor &amp; avbrottsradar</span> <button class="term term-inline" data-term="sequence_gap" type="button">[?]</button></h2>
+              <p class="muted" data-i18n="incidents_sub">Klicka på en markering i tidslinjen för att inspektera orsak och återställning.</p>
+            </div>
+            <div class="rocker mono" id="inc-window-seg">
+              <button class="rocker-btn active" data-win="24h">24H</button>
+              <button class="rocker-btn" data-win="7d">7D</button>
             </div>
           </div>
 
           <div class="inc-counters mono">
-            <div class="inc-stat"><span data-i18n="inc_total">Avbrottshändelser</span><strong id="inc-cnt-total">0</strong></div>
-            <div class="inc-stat"><span data-i18n="inc_repaired">Auto-reparerade</span><strong id="inc-cnt-repaired">0</strong></div>
-            <div class="inc-stat"><span data-i18n="inc_downtime">Total avbrottstid</span><strong id="inc-cnt-dur">0 s</strong></div>
+            <div class="inc-stat"><span data-i18n="inc_total">AVBROTTSHÄNDELSER</span><strong id="inc-cnt-total">0</strong></div>
+            <div class="inc-stat"><span data-i18n="inc_repaired">AUTO-REPARERADE</span><strong id="inc-cnt-repaired">0</strong></div>
+            <div class="inc-stat"><span data-i18n="inc_downtime">TOTAL AVBROTTSTID</span><strong id="inc-cnt-dur">0 s</strong></div>
           </div>
 
-          <div class="timeline-track-wrap">
-            <div id="incident-timeline" class="incident-timeline"></div>
-            <div class="timeline-labels mono"><span id="tl-start">-24h</span><span id="tl-mid">-12h</span><span data-i18n="now_lbl">Nu</span></div>
+          <div class="radar-rail-wrap">
+            <div id="incident-timeline" class="radar-rail"></div>
+            <div class="radar-scale mono"><span id="tl-start">-24h</span><span id="tl-mid">-12h</span><span data-i18n="now_lbl">Nu</span></div>
           </div>
-          <div id="incident-detail-box" class="incident-detail hidden"></div>
+          <div id="incident-detail-box" class="incident-detail mono hidden"></div>
         </section>
 
         <!-- Data Growth & Storage -->
-        <section class="glass">
-          <div class="sec-head">
+        <section class="panel-frame">
+          <div class="panel-head">
             <div>
               <h2 data-i18n="growth_title">Datatillväxt &amp; diskutrymme</h2>
-              <p class="sec-sub" id="growth-rate-sub">Beräknar lagringstakt och återstående diskutrymme.</p>
+              <p class="muted" id="growth-rate-sub">Beräknar Parquet-tillväxt per dygn.</p>
             </div>
-            <span id="disk-eta-pill" class="pill pill-info mono">--</span>
+            <span id="disk-eta-pill" class="stamp stamp-muted mono">--</span>
           </div>
 
-          <div class="growth-grid">
-            <div class="chart-box chart-growth"><canvas id="chart-growth"></canvas></div>
-            <div class="growth-side">
-              <div class="disk-bar-box">
-                <div class="disk-bar-head mono">
-                  <span data-i18n="disk_used_lbl">Använd disk</span>
-                  <span id="growth-disk-pct">--%</span>
-                </div>
-                <div class="bar-track"><div id="growth-disk-fill" class="bar-fill"></div></div>
+          <div class="growth-duo">
+            <div class="chart-growth-wrap"><canvas id="chart-growth"></canvas></div>
+            <div class="growth-breakdown">
+              <div class="disk-usage-row mono">
+                <div class="bar-block-head"><span data-i18n="disk_used_lbl">ANVÄND DISK</span><strong id="growth-disk-pct">--%</strong></div>
+                <div class="progress-rail"><div id="growth-disk-fill" class="progress-bar-fill"></div></div>
               </div>
               <div id="source-files-list" class="source-files mono"></div>
             </div>
@@ -512,44 +591,43 @@
       </div>
 
       <!-- ================================================================ -->
-      <!-- TAB: RESEARCH LAB & PIPELINE (Avancerat Tab 4)                   -->
+      <!-- VIEW 04: RESEARCH LAB & PROTOCOL                                  -->
       <!-- ================================================================ -->
       <div class="tab-pane hidden" data-pane="research">
-        <!-- Interactive 5-Step Scientific Protocol Stepper -->
-        <section class="glass">
-          <div class="sec-head">
+        <section class="panel-frame">
+          <div class="panel-head">
             <div>
-              <h2 data-i18n="pipeline_title">Forskningsprotokoll · Var vi är just nu</h2>
-              <p class="sec-sub" data-i18n="pipeline_sub">Strikt förregistrerad metod för att förhindra önsketänkande och överanpassning.</p>
+              <div class="eyebrow mono">PREREGISTRATION // PHASE 2 DISCIPLINE</div>
+              <h2 data-i18n="pipeline_title">Forskningsprotokoll · Studiens faser</h2>
+              <p class="muted" data-i18n="pipeline_sub">Varje steg låser utvärderingsregler innan någon analys körs.</p>
             </div>
           </div>
-          <div class="pipeline-steps">
-            <div class="pipe-step is-active"><span class="pipe-num">1</span><strong data-i18n="step1_t">Spela in (28 d)</strong><p data-i18n="step1_d">Sparar publika orderböcker &amp; avslut dygnet runt.</p></div>
-            <div class="pipe-step is-active"><span class="pipe-num">2</span><strong data-i18n="step2_t">Datakvalitet</strong><p data-i18n="step2_d">Fönster med luckor &gt;5s / klockfel &gt;100ms filtreras.</p></div>
-            <div class="pipe-step"><span class="pipe-num">3</span><strong data-i18n="step3_t">Analysera 75%</strong><p data-i18n="step3_d">Endast data före freeze används för modellbygge.</p></div>
-            <div class="pipe-step"><span class="pipe-num">4</span><strong data-i18n="step4_t">Holdout EN gång</strong><p data-i18n="step4_d">Orörd framåtdata avgör verklig netto-edge.</p></div>
-            <div class="pipe-step"><span class="pipe-num">5</span><strong data-i18n="step5_t">Beslut</strong><p data-i18n="step5_d">GO / PIVOT / EXTEND / STOP utan efterhandsjustering.</p></div>
+          <div class="protocol-grid">
+            <div class="proto-step is-done"><span class="proto-num mono">01</span><strong data-i18n="step1_t">Spela in (28 d)</strong><p data-i18n="step1_d">Publika orderböcker &amp; avslut dygnet runt.</p></div>
+            <div class="proto-step is-done"><span class="proto-num mono">02</span><strong data-i18n="step2_t">Datakvalitet</strong><p data-i18n="step2_d">Luckor &gt;5s eller klockfel &gt;100ms filtreras mekaniskt.</p></div>
+            <div class="proto-step"><span class="proto-num mono">03</span><strong data-i18n="step3_t">Analysera 75%</strong><p data-i18n="step3_d">Endast data före freeze används för modellval.</p></div>
+            <div class="proto-step"><span class="proto-num mono">04</span><strong data-i18n="step4_t">Holdout EN gång</strong><p data-i18n="step4_d">Orörd framåtdata testar verklig netto-edge.</p></div>
+            <div class="proto-step"><span class="proto-num mono">05</span><strong data-i18n="step5_t">Beslut</strong><p data-i18n="step5_d">GO / PIVOT / EXTEND / STOP utan efterhandsjustering.</p></div>
           </div>
         </section>
 
-        <!-- Research Summary & Experiments Leaderboard -->
-        <section class="glass research-section" id="sec-research">
-          <div class="sec-head">
+        <section class="panel-frame" id="sec-research">
+          <div class="panel-head">
             <div>
               <h2 data-i18n="research_title">Forskning (Offline-simulering)</h2>
-              <p class="sec-sub" data-i18n="research_sub">Registrerade hypoteser, globalt antal försök och ärligaste resultat med 95% konfidensintervall.</p>
+              <p class="muted" data-i18n="research_sub">Registrerade hypoteser, globalt försökstal och bästa ärliga resultat med klustrat 95% CI.</p>
             </div>
-            <div class="arena-pills">
-              <span id="res-power-pill" class="pill pill-warn mono">PILOT · UNDERPOWERED</span>
-              <span id="res-trials-pill" class="pill pill-info mono">0 försök</span>
+            <div class="header-badges mono">
+              <span id="res-power-pill" class="stamp stamp-warn">PILOT · UNDERPOWERED</span>
+              <span id="res-trials-pill" class="stamp stamp-muted">0 försök</span>
             </div>
           </div>
 
-          <div class="counters-grid mono">
-            <div class="counter-tile"><span data-i18n="res_experiments">Körda experiment</span><strong id="res-exp-cnt">0</strong></div>
-            <div class="counter-tile"><span data-i18n="res_trials">Globalt antal försök</span><strong id="res-trial-cnt">0</strong></div>
-            <div class="counter-tile"><span data-i18n="res_best_roi">Bästa ärliga ROI</span><strong id="res-best-roi">--</strong></div>
-            <div class="counter-tile"><span data-i18n="res_best_ci">95% CI (klustrat)</span><strong id="res-best-ci">--</strong></div>
+          <div class="ledger-kpis mono">
+            <div class="lkpi"><span data-i18n="res_experiments">Körda experiment</span><strong id="res-exp-cnt">0</strong></div>
+            <div class="lkpi"><span data-i18n="res_trials">Globalt antal försök</span><strong id="res-trial-cnt">0</strong></div>
+            <div class="lkpi"><span data-i18n="res_best_roi">Bästa ärliga ROI</span><strong id="res-best-roi">--</strong></div>
+            <div class="lkpi"><span data-i18n="res_best_ci">95% CI (klustrat)</span><strong id="res-best-ci">--</strong></div>
           </div>
 
           <div class="exp-table-wrap">
@@ -568,51 +646,56 @@
             </table>
           </div>
 
-          <div class="honest-note">
-            <span aria-hidden="true">&#9888;</span>
+          <div class="caution-strip">
+            <span class="caution-tag mono">VARNING</span>
             <span data-i18n="backtest_warning">Backtest-resultat är övre gränser, inte prognoser. Inget resultat får styra riktig handel utan godkänt framåtblickande holdout-test.</span>
           </div>
         </section>
       </div>
     </div>
+
+    <footer class="console-footer mono muted">
+      <span>PLOPP OBSERVATORY · READ-ONLY PUBLIC DATA</span>
+      <span data-i18n="shortcuts_hint">Genvägar: [1–4] Flikar · [V] Enkel/Avancerat · [T] Tema · [L] SV/EN · [?] Ordlista</span>
+    </footer>
   </main>
 
-  <!-- FLOATING ? BUTTON -->
-  <button id="fab-help" class="fab-help" type="button" title="Hjälp &amp; Ordlista" aria-label="Hjälp och ordlista">?</button>
-
-  <!-- ASK / EXPLAIN DRAWER -->
+  <!-- SLIDE-IN DRAWERS -->
   <aside id="help-drawer" class="drawer hidden" aria-hidden="true">
     <div class="drawer-head">
-      <h2 data-i18n="help_title">Så fungerar det här &amp; Ordlista</h2>
-      <button id="close-help" class="btn-icon" type="button">&times;</button>
+      <div>
+        <div class="eyebrow mono">MANUAL &amp; GLOSSARY</div>
+        <h2 data-i18n="help_title">Så fungerar det här &amp; Ordlista</h2>
+      </div>
+      <button id="close-help" class="tool-btn tool-sq" type="button" aria-label="Stäng">&times;</button>
     </div>
     <div class="drawer-body">
-      <h3 data-i18n="guide_title">Studien i 5 enkla steg</h3>
+      <h3 data-i18n="guide_title">Studien i 5 steg</h3>
       <ol class="guide-steps">
-        <li><strong data-i18n="step1_t">1. Spela in (28 dagar)</strong><p data-i18n="step1_d">Systemet sparar alla priser och orderrörelser publikt utan att handla.</p></li>
-        <li><strong data-i18n="step2_t">2. Verifiera datakvalitet</strong><p data-i18n="step2_d">Fönster med luckor &gt; 5 s eller klockfel &gt; 100 ms sorteras bort mekaniskt.</p></li>
-        <li><strong data-i18n="step3_t">3. Analysera första 75%</strong><p data-i18n="step3_d">Modeller och kostnader testas endast på de första tre veckorna.</p></li>
-        <li><strong data-i18n="step4_t">4. Testa EN gång på sista 25%</strong><p data-i18n="step4_d">Den orörda holdout-datan avgör om en verklig netto-edge finns.</p></li>
-        <li><strong data-i18n="step5_t">5. Beslut: GO / PIVOT / STOP / EXTEND</strong><p data-i18n="step5_d">Om ingen edge finns avslutas projektet — vilket sparar kapital.</p></li>
+        <li><strong data-i18n="step1_t">1. Spela in (28 d)</strong><p data-i18n="step1_d">Systemet sparar publika orderböcker och avslut dygnet runt utan handel.</p></li>
+        <li><strong data-i18n="step2_t">2. Datakvalitet</strong><p data-i18n="step2_d">Fönster med luckor &gt; 5 s eller klockfel &gt; 100 ms exkluderas mekaniskt.</p></li>
+        <li><strong data-i18n="step3_t">3. Analysera 75%</strong><p data-i18n="step3_d">Modeller testas endast på data före freeze-datum.</p></li>
+        <li><strong data-i18n="step4_t">4. Holdout EN gång</strong><p data-i18n="step4_d">Orörd framåtdata avgör om en verklig netto-edge finns.</p></li>
+        <li><strong data-i18n="step5_t">5. Beslut</strong><p data-i18n="step5_d">GO / PIVOT / EXTEND / STOP — noll edge är ett värdefullt resultat.</p></li>
       </ol>
-
       <h3 data-i18n="glossary_title">Ordlista (enkla förklaringar)</h3>
       <div id="glossary-list" class="glossary-list"></div>
     </div>
   </aside>
 
-  <!-- LIVE PLAIN-LANGUAGE EVENT STREAM DRAWER -->
   <aside id="events-drawer" class="drawer hidden" aria-hidden="true">
     <div class="drawer-head">
-      <h2 data-i18n="happening_title">Vad som händer just nu</h2>
-      <button id="close-events" class="btn-icon" type="button">&times;</button>
+      <div>
+        <div class="eyebrow mono">PLAIN-LANGUAGE STREAM</div>
+        <h2 data-i18n="happening_title">Vad som händer just nu</h2>
+      </div>
+      <button id="close-events" class="tool-btn tool-sq" type="button" aria-label="Stäng">&times;</button>
     </div>
     <div class="drawer-body">
       <div id="plain-events-list" class="plain-events-list mono"></div>
     </div>
   </aside>
 
-  <!-- FLOATING TERM TOOLTIP -->
   <div id="term-popover" class="term-popover hidden" role="tooltip"></div>
 
   <script src="/static/vendor/chart.umd.min.js"></script>
