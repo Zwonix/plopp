@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import threading
 from pathlib import Path
 from typing import Annotated
 
@@ -12,7 +13,11 @@ from aiohttp import web
 
 from plopp.config import load_config
 from plopp.dashboard.demo import DemoDataGenerator
-from plopp.dashboard.quality import create_dashboard_app, print_quality_report
+from plopp.dashboard.quality import (
+    collect_quality_metrics,
+    create_dashboard_app,
+    print_quality_report,
+)
 from plopp.recorder import RecorderOrchestrator
 from plopp.replay.replayer import MarketDataReplayer
 from plopp.storage.backup import create_backup, run_daily_backup_loop
@@ -77,6 +82,12 @@ def dashboard(
     cfg = load_config(config)
     configure_logging(cfg.log_level, cfg.log_format)
     demo_gen = DemoDataGenerator(cfg) if demo else None
+    if not demo:
+        threading.Thread(
+            target=lambda: collect_quality_metrics(cfg),
+            name="plopp-dash-warm",
+            daemon=True,
+        ).start()
     dash_app = create_dashboard_app(cfg, demo_generator=demo_gen)
     bind_host = host or cfg.telemetry.dashboard_host
     bind_port = port or cfg.telemetry.dashboard_port

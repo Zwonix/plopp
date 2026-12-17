@@ -45,8 +45,273 @@ _ALLOWED_STATIC = {
 
 _GROWTH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _RAW_SCAN_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_RO_LIVE_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _RAW_CACHE_MIN_FILES = 500
 _RAW_CACHE_TTL_S = 60.0
+_RO_LIVE_TTL_S = 2.5
+
+
+def _has_active_recorder(
+    run_row: dict[str, Any] | sqlite3.Row | None,
+    feeds: list[dict[str, Any]],
+    now_ns_val: int,
+) -> bool:
+    """Detect active recorder process across isolated OS processes via open run + fresh heartbeat."""
+    if not run_row or run_row["stopped_ts_ns"] is not None:
+        return False
+    if not feeds:
+        return False
+    return any(
+        f.get("updated_ts_ns") is not None and (now_ns_val - int(f["updated_ts_ns"])) <= 90_000_000_000
+        for f in feeds
+    )
+
+
+def _latest_parquet_rows(raw_dir: Path, source: str, table: str, *, max_files: int = 8, max_rows: int = 180) -> list[dict[str, Any]]:
+    """Read newest rows strictly read-only from only the latest partition/files (fast ~3ms tail)."""
+    import pyarrow.parquet as pq
+
+    tbl_dir = raw_dir / f"source={source}" / f"table={table}"
+    if not tbl_dir.is_dir():
+        return []
+    date_dirs = sorted(
+        (d for d in tbl_dir.iterdir() if d.is_dir() and d.name.startswith("date=")),
+        key=lambda d: d.name,
+        reverse=True,
+    )
+    rows: list[dict[str, Any]] = []
+    for ddir in date_dirs[:2]:
+        files = sorted(
+            (f for f in ddir.iterdir() if f.is_file() and f.name.endswith(".parquet")),
+            key=lambda f: f.name,
+            reverse=True,
+        )
+        for fp in files[:max_files]:
+            try:
+                tbl = pq.read_table(fp)
+                rows.extend(tbl.to_pylist())
+                if len(rows) >= max_rows:
+                    break
+            except (OSError, ValueError):
+                continue
+        # Stay on today's partition if we already got snapshots from it (avoids 3h midnight jumps)
+        if rows or len(rows) >= max_rows:
+            break
+    rows.sort(key=lambda r: int(r.get("recv_ts_ns") or 0))
+    return rows[-max_rows:]
+
+
+def _build_ro_live_snapshot(
+    *,
+    config: AppConfig,
+    run_row: dict[str, Any] | None,
+    feeds: list[dict[str, Any]],
+    markets_list: list[dict[str, Any]],
+    fee_snapshots_list: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Synthesize a live telemetry snapshot read-only when dashboard runs in an isolated process."""
+    cache_key = str(config.data_dir.resolve())
+    now_m = time.monotonic()
+    cached = _RO_LIVE_CACHE.get(cache_key)
+    if cached is not None and (now_m - cached[0]) < _RO_LIVE_TTL_S:
+        return cached[1]
+
+    raw_dir = config.raw_data_dir
+    poly_snaps = _latest_parquet_rows(raw_dir, "polymarket", "polymarket_book_snapshots", max_files=8, max_rows=360)
+    poly_bba = _latest_parquet_rows(raw_dir, "polymarket", "polymarket_best_bid_ask", max_files=6, max_rows=240)
+    bin_snaps = _latest_parquet_rows(raw_dir, "binance", "binance_book_snapshots", max_files=8, max_rows=240)
+    poly_trades = _latest_parquet_rows(raw_dir, "polymarket", "polymarket_trades", max_files=4, max_rows=30)
+    bin_trades = _latest_parquet_rows(raw_dir, "binance", "binance_trades", max_files=4, max_rows=30)
+
+    # Pick active live market: prefer non-closed window with end_ts > now_s and earliest expiry
+    now_s = time.time()
+    best_mkt: dict[str, Any] | None = None
+    live_candidates: list[tuple[float, dict[str, Any]]] = []
+    fallback_candidates: list[tuple[float, dict[str, Any]]] = []
+    for m in markets_list:
+        end_str = m.get("end_date")
+        end_ts = 0.0
+        if end_str:
+            try:
+                s = str(end_str).strip()
+                if s.endswith("Z"):
+                    s = s[:-1] + "+00:00"
+                end_ts = dt.datetime.fromisoformat(s).timestamp()
+            except ValueError:
+                end_ts = 0.0
+        if not m.get("closed") and end_ts > now_s:
+            live_candidates.append((end_ts, m))
+        elif not m.get("closed") or end_ts >= now_s - 60.0:
+            fallback_candidates.append((end_ts if end_ts > 0 else now_s + 900.0, m))
+    if live_candidates:
+        live_candidates.sort(key=lambda x: x[0])
+        best_mkt_end, best_mkt = live_candidates[0]
+    elif fallback_candidates:
+        fallback_candidates.sort(key=lambda x: x[0])
+        best_mkt_end, best_mkt = fallback_candidates[0]
+    elif markets_list:
+        best_mkt = markets_list[0]
+        best_mkt_end = 0.0
+    else:
+        best_mkt_end = 0.0
+
+    # Latest Polymarket Up & Down book snapshots for active market
+    outcomes_map: dict[str, dict[str, Any]] = {}
+    target_slug = best_mkt.get("slug") if best_mkt else (poly_snaps[-1]["market_slug"] if poly_snaps else None)
+    for row in poly_snaps:
+        if target_slug and row.get("market_slug") != target_slug:
+            continue
+        out = str(row.get("outcome") or "Up")
+        outcomes_map[out] = {
+            "asset_id": row.get("asset_id"),
+            "synced": True,
+            "tick_size": row.get("tick_size") or 0.01,
+            "best_bid": row.get("best_bid"),
+            "best_ask": row.get("best_ask"),
+            "mid_price": row.get("mid_price"),
+            "spread": row.get("spread"),
+            "bids": list(row.get("bids") or [])[:12],
+            "asks": list(row.get("asks") or [])[:12],
+            "recv_ts_ns": row.get("recv_ts_ns"),
+        }
+    for row in poly_bba:
+        if target_slug and row.get("market_slug") != target_slug:
+            continue
+        out = str(row.get("outcome") or "Up")
+        cur = outcomes_map.get(out)
+        if cur and int(row.get("recv_ts_ns") or 0) > int(cur.get("recv_ts_ns") or 0):
+            bb, ba = row.get("best_bid"), row.get("best_ask")
+            if bb is not None and ba is not None and 0.0 < bb < ba < 1.0:
+                cur["best_bid"] = bb
+                cur["best_ask"] = ba
+                cur["mid_price"] = round((bb + ba) / 2.0, 4)
+                cur["spread"] = round(ba - bb, 4)
+
+    tf = str((best_mkt or {}).get("timeframe") or "15m")
+    tf_secs = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}.get(tf, 900)
+    fee_json = next(
+        (fs.get("fee_schedule_json") for fs in fee_snapshots_list if fs.get("fee_schedule_json")),
+        None,
+    )
+    active_markets = []
+    if best_mkt or outcomes_map:
+        active_markets.append(
+            {
+                "slug": target_slug or "--",
+                "condition_id": (best_mkt or {}).get("condition_id", ""),
+                "question": (best_mkt or {}).get("question", target_slug or "Bitcoin Up or Down"),
+                "timeframe": tf,
+                "interval_s": tf_secs,
+                "price_to_beat": (best_mkt or {}).get("price_to_beat"),
+                "event_start_time": (best_mkt or {}).get("event_start_time"),
+                "end_date": (best_mkt or {}).get("end_date"),
+                "resolution_source": (best_mkt or {}).get("resolution_source"),
+                "fee_type": (best_mkt or {}).get("fee_type"),
+                "fee_schedule_json": fee_json,
+                "end_ts": best_mkt_end if best_mkt_end > 0 else None,
+                "outcomes": outcomes_map,
+            }
+        )
+
+    bin_latest = bin_snaps[-1] if bin_snaps else None
+    bin_data: dict[str, Any] = {}
+    if bin_latest:
+        bin_data = {
+            "symbol": bin_latest.get("symbol", "BTCUSDT"),
+            "synced": True,
+            "last_update_id": bin_latest.get("last_update_id"),
+            "best_bid": bin_latest.get("best_bid"),
+            "best_ask": bin_latest.get("best_ask"),
+            "mid_price": bin_latest.get("mid_price"),
+            "spread": bin_latest.get("spread"),
+            "bids": list(bin_latest.get("bids") or [])[:12],
+            "asks": list(bin_latest.get("asks") or [])[:12],
+        }
+
+    # Build combined price_history strictly scoped to the active window (or recent 25m)
+    window_start_ns = int((best_mkt_end - tf_secs) * 1_000_000_000) if best_mkt_end > tf_secs else 0
+    recent_floor_ns = time.time_ns() - 25 * 60 * 1_000_000_000
+    hist_floor_ns = max(window_start_ns, recent_floor_ns) if window_start_ns > 0 else recent_floor_ns
+
+    poly_up_series = [
+        (int(r["recv_ts_ns"]), r.get("mid_price"))
+        for r in poly_snaps
+        if (not target_slug or r.get("market_slug") == target_slug)
+        and str(r.get("outcome") or "") == "Up"
+        and r.get("mid_price") is not None
+    ]
+    p_idx = 0
+    last_up: float | None = poly_up_series[0][1] if poly_up_series else None
+    strike_val = (best_mkt or {}).get("price_to_beat")
+    price_history: list[dict[str, Any]] = []
+    filtered_bins = [r for r in bin_snaps if int(r["recv_ts_ns"]) >= hist_floor_ns] or bin_snaps[-30:]
+    for b_row in filtered_bins[-90:]:
+        ts_ns = int(b_row["recv_ts_ns"])
+        while p_idx < len(poly_up_series) and poly_up_series[p_idx][0] <= ts_ns:
+            last_up = poly_up_series[p_idx][1]
+            p_idx += 1
+        price_history.append(
+            {
+                "ts_ms": ts_ns // 1_000_000,
+                "btc_mid": b_row.get("mid_price"),
+                "poly_up_mid": last_up,
+                "price_to_beat": strike_val,
+                "active_slug": target_slug,
+            }
+        )
+
+    merged_trades: list[dict[str, Any]] = []
+    for tr in poly_trades:
+        merged_trades.append(
+            {
+                "ts_ms": int(tr.get("exchange_ts_ms") or (int(tr["recv_ts_ns"]) // 1_000_000)),
+                "source": "polymarket",
+                "market": f"{tr.get('market_slug', '')} ({tr.get('outcome', '')})",
+                "side": tr.get("side", ""),
+                "price": tr.get("price"),
+                "size": tr.get("size"),
+            }
+        )
+    for tr in bin_trades:
+        merged_trades.append(
+            {
+                "ts_ms": int(tr.get("trade_ts_ms") or (int(tr["recv_ts_ns"]) // 1_000_000)),
+                "source": "binance",
+                "market": tr.get("symbol", "BTCUSDT"),
+                "side": "SELL" if tr.get("is_buyer_maker") else "BUY",
+                "price": tr.get("price"),
+                "size": tr.get("quantity"),
+            }
+        )
+    merged_trades.sort(key=lambda t: int(t.get("ts_ms") or 0), reverse=True)
+
+    run_started_ns = int((run_row or {}).get("started_ts_ns") or 0)
+    snap: dict[str, Any] = {
+        "run_id": str((run_row or {}).get("run_id") or ""),
+        "region": config.region,
+        "uptime_s": round(max(0.0, (time.time_ns() - run_started_ns) / 1e9), 1) if run_started_ns else 0.0,
+        "writer": {},
+        "feeds": [
+            {
+                "feed": f["feed"],
+                "connected": f.get("connected", False),
+                "uptime_seconds": f.get("uptime_seconds", 0.0),
+                "total_messages": f.get("total_messages", 0),
+                "avg_msg_rate": f.get("msg_rate_per_s", 0.0),
+                "instant_msg_rate": f.get("msg_rate_per_s", 0.0),
+                "gap_count": f.get("gap_count", 0),
+                "last_msg_ts_ns": f.get("last_msg_ts_ns"),
+            }
+            for f in feeds
+        ],
+        "active_markets": active_markets,
+        "binance": bin_data,
+        "price_history": price_history,
+        "recent_trades": merged_trades[:40],
+        "recent_events": [],
+    }
+    _RO_LIVE_CACHE[cache_key] = (now_m, snap)
+    return snap
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -261,13 +526,14 @@ def _load_research_summary(db_path: Path = Path("research_out/experiments.sqlite
         conn.close()
 
 
-def _read_health_sql_snapshot(db_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
-    """Read lightweight feed, recent-gap, and clock-drift rows for health checks."""
+def _read_health_sql_snapshot(db_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None, bool]:
+    """Read lightweight feed, recent-gap, active-run, and clock-drift rows for health checks."""
     feeds: list[dict[str, Any]] = []
     gap_events_recent: list[dict[str, Any]] = []
     latest_drift: dict[str, Any] | None = None
+    is_live_run = False
     if not db_path.exists():
-        return feeds, gap_events_recent, latest_drift
+        return feeds, gap_events_recent, latest_drift, False
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
@@ -276,10 +542,9 @@ def _read_health_sql_snapshot(db_path: Path) -> tuple[list[dict[str, Any]], list
             "SELECT started_ts_ns, stopped_ts_ns FROM recorder_runs ORDER BY started_ts_ns DESC LIMIT 1"
         ).fetchone()
         run_elapsed_s = None
+        now_ns_val = time.time_ns()
         if run_row:
-            end_ns = run_row["stopped_ts_ns"] or int(
-                dt.datetime.now(dt.UTC).timestamp() * 1e9
-            )
+            end_ns = run_row["stopped_ts_ns"] or now_ns_val
             run_elapsed_s = max(1.0, (end_ns - run_row["started_ts_ns"]) / 1e9)
 
         for r in conn.execute("SELECT * FROM feed_heartbeats ORDER BY feed").fetchall():
@@ -296,8 +561,10 @@ def _read_health_sql_snapshot(db_path: Path) -> tuple[list[dict[str, Any]], list
                     "msg_rate_per_s": round(msg_rate, 2),
                     "gap_count": int(r["gap_count"]),
                     "last_msg_ts_ns": r["last_msg_ts_ns"],
+                    "updated_ts_ns": r["updated_ts_ns"],
                 }
             )
+        is_live_run = _has_active_recorder(run_row, feeds, now_ns_val)
 
         for r in conn.execute(
             """
@@ -328,7 +595,7 @@ def _read_health_sql_snapshot(db_path: Path) -> tuple[list[dict[str, Any]], list
             latest_drift = dict(cd_row)
     finally:
         conn.close()
-    return feeds, gap_events_recent, latest_drift
+    return feeds, gap_events_recent, latest_drift, is_live_run
 
 
 def _merge_banner_feeds(
@@ -367,8 +634,10 @@ def collect_fast_health(
         }
 
     disk = check_disk_usage(config.data_dir)
-    feeds, gap_events_recent, latest_drift = _read_health_sql_snapshot(config.metadata_db_path)
-    mode = "live" if live_state is not None else "historical"
+    feeds, gap_events_recent, latest_drift, has_active_run = _read_health_sql_snapshot(
+        config.metadata_db_path
+    )
+    mode = "live" if (live_state is not None or has_active_run) else "historical"
     live_snapshot = live_state.snapshot() if live_state is not None else None
     banner_feeds = _merge_banner_feeds(feeds, live_snapshot)
     banner = evaluate_system_status(
@@ -453,6 +722,7 @@ def collect_quality_metrics(
                         "msg_rate_per_s": round(msg_rate, 2),
                         "gap_count": int(r["gap_count"]),
                         "last_msg_ts_ns": r["last_msg_ts_ns"],
+                        "updated_ts_ns": r["updated_ts_ns"],
                     }
                 )
 
@@ -599,14 +869,24 @@ def collect_quality_metrics(
         finally:
             conn.close()
 
-    mode = "live" if live_state is not None else "historical"
-    live_snapshot = live_state.snapshot() if live_state is not None else None
+    now_ns = time.time_ns()
+    latest_run = runs[0] if runs else None
+    mode = "live" if (live_state is not None or _has_active_recorder(latest_run, feeds, now_ns)) else "historical"
+    live_snapshot: dict[str, Any] | None = None
+    if live_state is not None:
+        live_snapshot = live_state.snapshot()
+    elif mode == "live":
+        live_snapshot = _build_ro_live_snapshot(
+            config=config,
+            run_row=latest_run,
+            feeds=feeds,
+            markets_list=markets_list,
+            fee_snapshots_list=fee_snapshots_list,
+        )
     if live_snapshot and live_snapshot.get("price_history"):
         live_snapshot["price_history"] = downsample_series(
             live_snapshot["price_history"], 180, "btc_mid"
         )
-
-    now_ns = time.time_ns()
     disk_dict: dict[str, Any] = {
         "used_percent": round(disk.used_percent, 2),
         "free_gb": round(disk.free_bytes / (1024**3), 2),
@@ -901,6 +1181,7 @@ def create_dashboard_app(
                     payload["generated_utc"] = dt.datetime.now(dt.UTC).isoformat()
                 else:
                     payload = await asyncio.to_thread(collect_quality_metrics, config, None)
+                    interval = 2.0 if payload.get("mode") == "live" else 5.0
 
                 frame = f"data: {json.dumps(payload)}\n\n".encode()
                 await resp.write(frame)

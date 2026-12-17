@@ -511,4 +511,135 @@ def test_m5_config_ignores_empty_env_and_subprocess_builder(tmp_path, monkeypatc
             sys.path.remove(str(root))
 
 
+@pytest.mark.asyncio
+async def test_isolated_subprocess_detects_live_mode_and_ro_tail_snapshot(tmp_data_dir, monkeypatch):
+    """Isolated dashboard subprocess (live_state=None) must detect active runs and build read-only live tails without /health touching Parquet."""
+    import datetime as dt
+    import time
+
+    from plopp.config import StorageConfig
+    from plopp.storage.parquet_writer import ParquetBatchWriter
+
+    cfg = AppConfig(
+        region="iso-live",
+        data_dir=tmp_data_dir,
+        metadata_db_path=tmp_data_dir / "metadata.sqlite",
+    )
+    now_ns_val = time.time_ns()
+    start_s = int(now_ns_val // 1_000_000_000)
+    end_s = start_s + 600
+    st_iso = dt.datetime.fromtimestamp(start_s, tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    en_iso = dt.datetime.fromtimestamp(end_s, tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    db = MetadataDB(cfg.metadata_db_path)
+    await db.connect()
+    await db.record_run_start("live-run-1", "iso-live", now_ns_val - 60_000_000_000, "{}")
+    await db.upsert_feed_heartbeat(
+        feed="polymarket_clob",
+        connected=True,
+        uptime_seconds=60.0,
+        total_messages=500,
+        gap_count=0,
+        last_msg_ts_ns=now_ns_val - 1_000_000_000,
+        last_exchange_ts_ms=start_s * 1000,
+        updated_ts_ns=now_ns_val - 1_000_000_000,
+    )
+    await db.upsert_market(
+        {
+            "condition_id": "0xiso",
+            "market_id": "1",
+            "slug": f"btc-updown-15m-{start_s}",
+            "asset": "btc",
+            "timeframe": "15m",
+            "question": "Bitcoin Up or Down",
+            "description": "",
+            "resolution_source": "chainlink",
+            "price_to_beat": 95000.0,
+            "final_price": None,
+            "event_start_time": st_iso,
+            "end_date": en_iso,
+            "outcomes": ["Up", "Down"],
+            "clob_token_ids": ["tok-u", "tok-d"],
+            "tick_size": 0.01,
+            "min_order_size": 5.0,
+            "fees_enabled": True,
+            "fee_type": "crypto_btc_5m_15m_fees",
+            "closed": False,
+            "resolution_status": "active",
+            "winning_outcome": None,
+            "discovered_ts_ns": now_ns_val - 30_000_000_000,
+            "resolved_ts_ns": None,
+            "updated_ts_ns": now_ns_val - 1_000_000_000,
+            "raw_json": "{}",
+        }
+    )
+    await db.close()
+
+    writer = ParquetBatchWriter(cfg.raw_data_dir, StorageConfig(batch_size=10, flush_interval_seconds=0.1))
+    writer.start()
+    writer.enqueue_nowait(
+        "binance",
+        "binance_book_snapshots",
+        {
+            "recv_ts_ns": now_ns_val - 500_000_000,
+            "monotonic_ns": 1,
+            "exchange_ts_ms": start_s * 1000,
+            "local_seq": 1,
+            "symbol": "BTCUSDT",
+            "last_update_id": 100,
+            "source_kind": "periodic_top_n",
+            "bids": [{"price": 95100.0, "size": 1.2}],
+            "asks": [{"price": 95101.0, "size": 0.9}],
+            "best_bid": 95100.0,
+            "best_ask": 95101.0,
+            "mid_price": 95100.5,
+            "spread": 1.0,
+        },
+    )
+    writer.enqueue_nowait(
+        "polymarket",
+        "polymarket_book_snapshots",
+        {
+            "recv_ts_ns": now_ns_val - 500_000_000,
+            "monotonic_ns": 1,
+            "exchange_ts_ms": start_s * 1000,
+            "local_seq": 1,
+            "market_slug": f"btc-updown-15m-{start_s}",
+            "condition_id": "0xiso",
+            "asset_id": "tok-u",
+            "outcome": "Up",
+            "source_kind": "ws_book",
+            "book_hash": "h1",
+            "bids": [{"price": 0.59, "size": 100.0}],
+            "asks": [{"price": 0.61, "size": 100.0}],
+            "best_bid": 0.59,
+            "best_ask": 0.61,
+            "mid_price": 0.60,
+            "spread": 0.02,
+            "tick_size": 0.01,
+        },
+    )
+    await writer.close()
+
+    m = collect_quality_metrics(cfg, live_state=None)
+    assert m["mode"] == "live"
+    assert m["live"] is not None
+    assert m["live"]["binance"]["mid_price"] == 95100.5
+    assert m["live"]["active_markets"][0]["outcomes"]["Up"]["mid_price"] == 0.60
+    assert len(m["live"]["price_history"]) == 1
+
+    # Confirm /health STILL stays strictly zero-Parquet even when isolated live mode is active
+    def _boom(*_a, **_k):
+        raise AssertionError("/health must never scan Parquet")
+
+    monkeypatch.setattr("plopp.dashboard.quality._scan_raw_parquet_metrics", _boom)
+    monkeypatch.setattr("plopp.dashboard.quality._latest_parquet_rows", _boom)
+    app = create_dashboard_app(cfg, live_state=None)
+    async with TestClient(TestServer(app)) as client:
+        r = await client.get("/health")
+        assert r.status == 200
+        assert (await r.json())["mode"] == "live"
+
+
+
 
