@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Iterable
 
 
 @dataclass(slots=True)
@@ -102,11 +102,55 @@ class PolymarketBook:
         asks: Iterable[tuple[float, float]],
         book_hash: str | None = None,
         exchange_ts_ms: int | None = None,
-    ) -> None:
+        only_if_newer: bool = False,
+    ) -> bool:
+        if (
+            only_if_newer
+            and self.synced
+            and exchange_ts_ms is not None
+            and self.last_exchange_ts_ms is not None
+            and exchange_ts_ms < self.last_exchange_ts_ms
+        ):
+            return False
         self.book.apply_snapshot(bids, asks)
         self.synced = True
         self.last_hash = book_hash
         self.last_exchange_ts_ms = exchange_ts_ms
+        return True
+
+    def validate_top_of_book(
+        self,
+        *,
+        reported_best_bid: float | None = None,
+        reported_best_ask: float | None = None,
+    ) -> str | None:
+        """Validate book non-crossing & reported top-of-book once all deltas in a batch apply."""
+        if not self.synced:
+            return "unsynced_book"
+
+        if self.book.is_crossed():
+            self.synced = False
+            return "crossed_book"
+
+        # Verify reported top-of-book against local reconstruction (within floating eps)
+        eps = 1e-9
+        local_bb = self.book.best_bid()
+        local_ba = self.book.best_ask()
+        if (
+            reported_best_bid is not None
+            and local_bb is not None
+            and abs(local_bb - reported_best_bid) > eps
+        ):
+            self.synced = False
+            return f"best_bid_mismatch(local={local_bb},reported={reported_best_bid})"
+        if (
+            reported_best_ask is not None
+            and local_ba is not None
+            and abs(local_ba - reported_best_ask) > eps
+        ):
+            self.synced = False
+            return f"best_ask_mismatch(local={local_ba},reported={reported_best_ask})"
+        return None
 
     def apply_price_change(
         self,
@@ -118,9 +162,12 @@ class PolymarketBook:
         reported_best_ask: float | None = None,
         book_hash: str | None = None,
         exchange_ts_ms: int | None = None,
+        validate_top: bool = True,
     ) -> str | None:
         """Apply a Polymarket price_change item.
 
+        When validate_top=False (multi-item batch frame), caller must invoke
+        validate_top_of_book() once after all items in the batch are applied.
         Returns an integrity error reason string if resync is needed, else None.
         """
         if not self.synced:
@@ -139,23 +186,12 @@ class PolymarketBook:
         if exchange_ts_ms is not None:
             self.last_exchange_ts_ms = exchange_ts_ms
 
-        if self.book.is_crossed():
-            self.synced = False
-            return "crossed_book"
-
-        # Verify reported top-of-book against local reconstruction (within floating eps)
-        eps = 1e-9
-        local_bb = self.book.best_bid()
-        local_ba = self.book.best_ask()
-        if reported_best_bid is not None and local_bb is not None:
-            if abs(local_bb - reported_best_bid) > eps:
-                self.synced = False
-                return f"best_bid_mismatch(local={local_bb},reported={reported_best_bid})"
-        if reported_best_ask is not None and local_ba is not None:
-            if abs(local_ba - reported_best_ask) > eps:
-                self.synced = False
-                return f"best_ask_mismatch(local={local_ba},reported={reported_best_ask})"
-        return None
+        if not validate_top:
+            return None
+        return self.validate_top_of_book(
+            reported_best_bid=reported_best_bid,
+            reported_best_ask=reported_best_ask,
+        )
 
 
 class BinanceOrderBook:

@@ -24,6 +24,7 @@ class PolymarketConfig(BaseModel):
     fee_snapshot_interval_seconds: float = 86400.0
     ping_interval_seconds: float = 10.0
     heartbeat_timeout_seconds: float = 25.0
+    data_stall_timeout_seconds: float = 60.0
     book_resync_interval_seconds: float = 300.0
     rest_timeout_seconds: float = 10.0
 

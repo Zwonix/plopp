@@ -20,6 +20,8 @@ class FeedStats:
     total_messages: int = 0
     gap_count: int = 0
     last_msg_ts_ns: int | None = None
+    last_data_msg_ts_ns: int | None = None
+    last_keepalive_ts_ns: int | None = None
     last_exchange_ts_ms: int | None = None
     disconnected_since_mono: float | None = field(default_factory=time.monotonic)
     connected_since_mono: float | None = None

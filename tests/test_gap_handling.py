@@ -1,12 +1,16 @@
 """Unit tests for sequence-gap detection and resync triggers."""
 
+import asyncio
 import json
 
 import aiohttp
 import pytest
+from aiohttp import web
 
-from plopp.config import BinanceConfig, StorageConfig
+from plopp.config import BinanceConfig, PolymarketConfig, StorageConfig
 from plopp.feeds.binance_spot import BinanceSpotFeed
+from plopp.feeds.polymarket_clob import PolymarketClobFeed
+from plopp.feeds.polymarket_discovery import ActiveTokenMeta
 from plopp.orderbook import BinanceOrderBook, PolymarketBook, SequenceGap
 from plopp.storage.metadata_db import MetadataDB
 from plopp.storage.parquet_writer import ParquetBatchWriter
@@ -87,3 +91,168 @@ async def test_binance_feed_records_aggtrade_gap_marker(tmp_data_dir):
     assert rows[0]["reason"] == "trade_id_gap"
     assert rows[0]["expected_seq"] == 51
     assert rows[0]["actual_seq"] == 53
+
+
+def _dummy_token(tid: str = "tok-up") -> ActiveTokenMeta:
+    return ActiveTokenMeta(
+        asset_id=tid,
+        outcome="Up",
+        market_slug="btc-updown-15m-1700000000",
+        condition_id="cond-1",
+        tick_size=0.01,
+        end_ts=9_999_999_999.0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_c1_multi_item_batch_no_false_mismatch_and_nonblocking_resync(tmp_data_dir):
+    """Multi-item price_changes validate post-batch; true mismatch queues resync non-blockingly."""
+    db = MetadataDB(tmp_data_dir / "meta.sqlite")
+    await db.connect()
+    writer = ParquetBatchWriter(tmp_data_dir / "raw", StorageConfig(batch_size=20, flush_interval_seconds=0.1))
+    writer.start()
+
+    async with aiohttp.ClientSession() as session:
+        feed = PolymarketClobFeed(config=PolymarketConfig(), session=session, db=db, writer=writer)
+        tok = _dummy_token("tok-up")
+        await feed.update_tokens({"tok-up": tok})
+        feed.books["tok-up"].apply_book_snapshot(
+            bids=[(0.50, 100.0), (0.48, 50.0)],
+            asks=[(0.52, 100.0)],
+            book_hash="h0",
+            exchange_ts_ms=1000,
+        )
+
+        # Frame removes 0.50 and inserts 0.49; post-batch reported best_bid is 0.49 on both items
+        frame_ok = {
+            "event_type": "price_change",
+            "timestamp": "1050",
+            "price_changes": [
+                {
+                    "asset_id": "tok-up",
+                    "side": "BUY",
+                    "price": "0.50",
+                    "size": "0",
+                    "best_bid": "0.49",
+                    "best_ask": "0.52",
+                    "hash": "h1",
+                },
+                {
+                    "asset_id": "tok-up",
+                    "side": "BUY",
+                    "price": "0.49",
+                    "size": "40",
+                    "best_bid": "0.49",
+                    "best_ask": "0.52",
+                    "hash": "h2",
+                },
+            ],
+        }
+        await feed._handle_event(frame_ok, 1_050_000_000, 100)
+        assert feed.stats.gap_count == 0
+        assert feed.books["tok-up"].synced is True
+        assert feed.books["tok-up"].book.best_bid() == 0.49
+        assert feed._resync_queue.qsize() == 0
+
+        # Stale periodic REST snapshot (ex_ts=900 < 1050) must NOT overwrite synced book
+        stale_applied = feed.books["tok-up"].apply_book_snapshot(
+            bids=[(0.30, 10.0)],
+            asks=[(0.70, 10.0)],
+            book_hash="old",
+            exchange_ts_ms=900,
+            only_if_newer=True,
+        )
+        assert stale_applied is False
+        assert feed.books["tok-up"].book.best_bid() == 0.49
+
+        # Genuine post-batch mismatch triggers 1 gap & queues background resync synchronously
+        frame_bad = {
+            "event_type": "price_change",
+            "timestamp": "1100",
+            "price_changes": [
+                {
+                    "asset_id": "tok-up",
+                    "side": "BUY",
+                    "price": "0.49",
+                    "size": "60",
+                    "best_bid": "0.42",
+                    "best_ask": "0.52",
+                    "hash": "h3",
+                }
+            ],
+        }
+        await feed._handle_event(frame_bad, 1_100_000_000, 200)
+        assert feed.stats.gap_count == 1
+        assert feed.books["tok-up"].synced is False
+        assert feed._resync_queue.qsize() == 1
+        queued_tid, queued_reason = feed._resync_queue.get_nowait()
+        assert (queued_tid, queued_reason) == ("tok-up", "integrity_mismatch")
+        feed._resync_queue.task_done()
+
+    await writer.close()
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_h2_pong_keepalive_does_not_mask_data_stall(tmp_data_dir):
+    """PONG frames update last_keepalive_ts_ns only and trigger data_stall_timeout."""
+    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        try:
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT and msg.data == "PING":
+                    await ws.send_str("PONG")
+        except asyncio.CancelledError:
+            pass
+        return ws
+
+    async def book_handler(_request: web.Request) -> web.Response:
+        return web.json_response({"bids": [{"price": "0.49", "size": "10"}], "asks": [{"price": "0.51", "size": "10"}], "timestamp": "1000", "hash": "h0"})
+
+    app = web.Application()
+    app.router.add_get("/ws/market", ws_handler)
+    app.router.add_get("/book", book_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    db = MetadataDB(tmp_data_dir / "meta.sqlite")
+    await db.connect()
+    writer = ParquetBatchWriter(tmp_data_dir / "raw", StorageConfig(batch_size=10, flush_interval_seconds=0.1))
+    writer.start()
+
+    try:
+        cfg = PolymarketConfig(
+            clob_ws_url=f"ws://127.0.0.1:{port}/ws/market",
+            clob_base_url=f"http://127.0.0.1:{port}",
+            ping_interval_seconds=0.03,
+            heartbeat_timeout_seconds=0.5,
+            data_stall_timeout_seconds=0.12,
+            book_resync_interval_seconds=60.0,
+        )
+        async with aiohttp.ClientSession() as session:
+            feed = PolymarketClobFeed(config=cfg, session=session, db=db, writer=writer)
+            await feed.update_tokens({"tok-up": _dummy_token("tok-up")})
+            task = asyncio.create_task(feed.run())
+            # Wait just long enough for data_stall_timeout to fire once via PONG loop
+            deadline = asyncio.get_running_loop().time() + 3.0
+            while feed.stats.gap_count == 0 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.03)
+            feed.stop()
+            await asyncio.wait_for(task, timeout=2.0)
+
+        assert feed.stats.last_keepalive_ts_ns is not None
+        assert feed.stats.last_data_msg_ts_ns is None
+        assert feed.stats.last_msg_ts_ns is None
+
+        async with db.conn.execute("SELECT reason, gap_duration_ms FROM gap_events") as cur:
+            gaps = [dict(r) for r in await cur.fetchall()]
+        assert any(g["reason"] == "data_stall_timeout" and (g["gap_duration_ms"] or 0.0) >= 100.0 for g in gaps)
+    finally:
+        await writer.close()
+        await db.close()
+        await runner.cleanup()
+
