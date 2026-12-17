@@ -85,7 +85,7 @@ class AlertManager:
                         sent_any = True
                     else:
                         log.error("telegram_alert_failed", status=resp.status)
-            except Exception as exc:
+            except (aiohttp.ClientError, OSError, TimeoutError) as exc:
                 log.error("telegram_alert_error", error=str(exc))
 
         if self._cfg.discord_webhook_url:
@@ -99,7 +99,7 @@ class AlertManager:
                         sent_any = True
                     else:
                         log.error("discord_alert_failed", status=resp.status)
-            except Exception as exc:
+            except (aiohttp.ClientError, OSError, TimeoutError) as exc:
                 log.error("discord_alert_error", error=str(exc))
 
         return sent_any

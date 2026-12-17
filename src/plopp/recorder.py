@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
 import sys
+import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -24,6 +27,80 @@ from plopp.telemetry.alerts import AlertManager, check_disk_usage
 from plopp.telemetry.clock import now_ns, probe_clock_drift, probe_endpoint_latencies
 
 log = structlog.get_logger(__name__)
+
+
+class RecorderAlreadyRunningError(RuntimeError):
+    """Raised when a second recorder tries to lock an active data directory."""
+
+
+class RecorderLock:
+    """Exclusive OS-level single-instance lock file preventing concurrent DB/Parquet writers."""
+
+    def __init__(self, lock_path: Path, run_id: str) -> None:
+        self._path = lock_path
+        self._run_id = run_id
+        self._fd: int | None = None
+
+    def acquire(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDWR | os.O_CREAT
+        fd = os.open(str(self._path), flags, 0o600)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b" ")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            owner = ""
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                owner = os.read(fd, 128).decode(errors="replace").strip()
+            except OSError:
+                owner = ""
+            os.close(fd)
+            detail = f" ({owner})" if owner else ""
+            raise RecorderAlreadyRunningError(
+                f"Another Plopp recorder is already running with lock {self._path}{detail}"
+            ) from exc
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            payload = f"pid={os.getpid()} run_id={self._run_id}\n".encode()
+            os.write(fd, payload)
+        except OSError:
+            pass
+        self._fd = fd
+
+    def release(self) -> None:
+        fd = self._fd
+        if fd is None:
+            return
+        self._fd = None
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 class RecorderOrchestrator:
@@ -102,7 +179,7 @@ class RecorderOrchestrator:
                     )
                     if abs(sample.offset_ms) > self._cfg.telemetry.clock_drift_warn_ms:
                         await alerts.send(
-                            "clock_drift",
+                            f"clock_drift:{sample.source}",
                             "Clock drift threshold exceeded",
                             f"offset={sample.offset_ms:.2f}ms source={sample.source}",
                             severity="WARN",
@@ -160,14 +237,14 @@ class RecorderOrchestrator:
                 )
                 if disk.used_percent >= self._cfg.telemetry.disk_crit_percent:
                     await alerts.send(
-                        "disk_crit",
+                        f"disk_crit:{disk.path}",
                         "Disk usage CRITICAL",
                         f"{disk.used_percent:.1f}% used on {disk.path}",
                         severity="CRIT",
                     )
                 elif disk.used_percent >= self._cfg.telemetry.disk_warn_percent:
                     await alerts.send(
-                        "disk_warn",
+                        f"disk_warn:{disk.path}",
                         "Disk usage warning",
                         f"{disk.used_percent:.1f}% used on {disk.path}",
                         severity="WARN",
@@ -198,39 +275,107 @@ class RecorderOrchestrator:
 
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
+
+    async def _supervise_until_stop(
+        self,
+        worker_tasks: list[asyncio.Task[Any]],
+        alerts: AlertManager,
+    ) -> BaseException | None:
+        """Wait for stop signal or duration limit, failing fast if any child task dies."""
+        deadline = (time.monotonic() + self._duration) if self._duration is not None else None
+        active_workers = [t for t in worker_tasks if t is not None]
+
+        while not self._stop_event.is_set():
+            for wt in active_workers:
+                if wt.done():
+                    exc: BaseException | None = None
+                    if not wt.cancelled():
+                        exc = wt.exception()
+                    if exc is None:
+                        exc = RuntimeError(f"Recorder child task '{wt.get_name()}' exited unexpectedly")
+                    log.error("recorder_worker_crashed", worker=wt.get_name(), error=str(exc))
+                    try:
+                        await alerts.send(
+                            f"worker_crash:{wt.get_name()}",
+                            f"Recorder worker crashed: {wt.get_name()}",
+                            str(exc),
+                            severity="CRIT",
+                        )
+                    except OSError:
+                        pass
+                    self._stop_event.set()
+                    return exc
+
+            timeout: float | None = None
+            if deadline is not None:
+                timeout = max(0.0, deadline - time.monotonic())
+                if timeout == 0.0:
+                    log.info("recorder_duration_elapsed", duration_seconds=self._duration)
+                    self._stop_event.set()
+                    return None
+
+            stop_waiter = asyncio.create_task(self._stop_event.wait(), name="stop-signal")
+            wait_set: set[asyncio.Task[Any]] = {stop_waiter, *[w for w in active_workers if not w.done()]}
+            done, _pending = await asyncio.wait(
+                wait_set,
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not stop_waiter.done():
+                stop_waiter.cancel()
+                try:
+                    await stop_waiter
+                except asyncio.CancelledError:
+                    pass
+
+            if not done and deadline is not None:
+                log.info("recorder_duration_elapsed", duration_seconds=self._duration)
+                self._stop_event.set()
+                return None
+
+        return None
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
         self._install_signal_handlers(loop)
 
         self._cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        lock = RecorderLock(self._cfg.metadata_db_path.with_suffix(".lock"), self._run_id)
+        lock.acquire()
+
         db = MetadataDB(self._cfg.metadata_db_path)
-        await db.connect()
-
-        writer = ParquetBatchWriter(
-            self._cfg.raw_data_dir,
-            self._cfg.storage,
-            run_id=self._run_id,
-            db=db,
-        )
-        writer.start()
-
-        start_ts_ns, _ = now_ns()
-        await db.record_run_start(
-            self._run_id,
-            self._cfg.region,
-            start_ts_ns,
-            self._cfg.model_dump_json(),
-        )
-
-        connector = aiohttp.TCPConnector(limit=32)
-        headers = {"User-Agent": "plopp-readonly-recorder/0.1"}
+        db_connected = False
+        writer: ParquetBatchWriter | None = None
         runner: web.AppRunner | None = None
         clean_shutdown = True
+        run_started = False
 
         try:
+            await db.connect()
+            db_connected = True
+
+            writer = ParquetBatchWriter(
+                self._cfg.raw_data_dir,
+                self._cfg.storage,
+                run_id=self._run_id,
+                db=db,
+            )
+            writer.start()
+
+            start_ts_ns, _ = now_ns()
+            await db.record_run_start(
+                self._run_id,
+                self._cfg.region,
+                start_ts_ns,
+                self._cfg.model_dump_json(),
+            )
+            run_started = True
+
+            connector = aiohttp.TCPConnector(limit=32)
+            headers = {"User-Agent": "plopp-readonly-recorder/0.1"}
+
             async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
                 alerts = AlertManager(self._cfg.alerts, session=session)
                 live_state = LiveStateHub(run_id=self._run_id, region=self._cfg.region)
@@ -285,7 +430,7 @@ class RecorderOrchestrator:
                         live_state.sample_1hz()
                         try:
                             await asyncio.wait_for(self._stop_event.wait(), timeout=1.0)
-                        except asyncio.TimeoutError:
+                        except TimeoutError:
                             pass
 
                 tasks = [
@@ -304,6 +449,9 @@ class RecorderOrchestrator:
                         name="telemetry-loop",
                     ),
                 ]
+                supervised = [*tasks]
+                if writer.task is not None:
+                    supervised.append(writer.task)
 
                 log.info(
                     "recorder_started",
@@ -312,16 +460,11 @@ class RecorderOrchestrator:
                     duration_seconds=self._duration,
                 )
 
-                if self._duration is not None:
-                    try:
-                        await asyncio.wait_for(self._stop_event.wait(), timeout=self._duration)
-                    except asyncio.TimeoutError:
-                        log.info("recorder_duration_elapsed", duration_seconds=self._duration)
-                        self._stop_event.set()
-                else:
-                    await self._stop_event.wait()
+                fatal_err = await self._supervise_until_stop(supervised, alerts)
+                if fatal_err is not None:
+                    clean_shutdown = False
 
-                log.info("recorder_stopping")
+                log.info("recorder_stopping", clean=clean_shutdown)
                 discovery.stop()
                 clob_feed.stop()
                 binance_feed.stop()
@@ -345,6 +488,9 @@ class RecorderOrchestrator:
                     t.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
 
+                if fatal_err is not None:
+                    raise fatal_err
+
         except Exception as exc:
             clean_shutdown = False
             log.exception("recorder_fatal_error", error=str(exc))
@@ -352,14 +498,19 @@ class RecorderOrchestrator:
         finally:
             if runner is not None:
                 await runner.cleanup()
-            await writer.close()
-            stop_ts_ns, _ = now_ns()
-            await db.record_run_stop(self._run_id, stop_ts_ns, clean_shutdown=clean_shutdown)
-            await db.close()
-            log.info(
-                "recorder_stopped",
-                run_id=self._run_id,
-                parquet_rows=writer.total_written,
-                parquet_files=writer.total_files,
-                dropped_rows=writer.dropped_rows,
-            )
+            if writer is not None:
+                await writer.close()
+            if db_connected and run_started:
+                stop_ts_ns, _ = now_ns()
+                await db.record_run_stop(self._run_id, stop_ts_ns, clean_shutdown=clean_shutdown)
+            if db_connected:
+                await db.close()
+            lock.release()
+            if writer is not None:
+                log.info(
+                    "recorder_stopped",
+                    run_id=self._run_id,
+                    parquet_rows=writer.total_written,
+                    parquet_files=writer.total_files,
+                    dropped_rows=writer.dropped_rows,
+                )

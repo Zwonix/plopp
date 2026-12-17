@@ -79,8 +79,8 @@ def parse_sntp_response(packet: bytes, t1_ns: int, t4_ns: int) -> float:
     rx_sec, rx_frac = struct.unpack("!II", packet[32:40])
     tx_sec, tx_frac = struct.unpack("!II", packet[40:48])
 
-    t2_ns = int(((rx_sec - _NTP_EPOCH_DELTA) + (rx_frac / 2**32)) * 1_000_000_000)
-    t3_ns = int(((tx_sec - _NTP_EPOCH_DELTA) + (tx_frac / 2**32)) * 1_000_000_000)
+    t2_ns = (rx_sec - _NTP_EPOCH_DELTA) * 1_000_000_000 + ((rx_frac * 1_000_000_000) >> 32)
+    t3_ns = (tx_sec - _NTP_EPOCH_DELTA) * 1_000_000_000 + ((tx_frac * 1_000_000_000) >> 32)
 
     # Standard NTP offset: theta = ((T2 - T1) + (T3 - T4)) / 2  (server - local)
     # Return (local - server) in ms so positive means local clock is ahead, matching chrony "fast".
@@ -112,7 +112,7 @@ async def _run_cmd(args: list[str], timeout: float = 5.0) -> tuple[int, str]:
     )
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         proc.kill()
         await proc.communicate()
         return -1, "timeout"
@@ -144,7 +144,7 @@ async def probe_clock_drift(ntp_server: str = "pool.ntp.org") -> ClockDriftSampl
     try:
         offset = await asyncio.to_thread(_sntp_query_sync, ntp_server, 3.0)
         return ClockDriftSample(ts_ns, mono_ns, f"sntp:{ntp_server}", offset)
-    except Exception as exc:
+    except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
         log.warning("clock_drift_probe_failed", server=ntp_server, error=str(exc))
         return ClockDriftSample(ts_ns, mono_ns, f"sntp:{ntp_server}", None, str(exc))
 
@@ -177,7 +177,7 @@ async def probe_endpoint_latencies(
                         status_code=resp.status,
                     )
                 )
-        except Exception as exc:
+        except (aiohttp.ClientError, OSError, TimeoutError) as exc:
             t1 = time.monotonic_ns()
             samples.append(
                 LatencyProbeSample(
