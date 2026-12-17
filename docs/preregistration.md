@@ -111,6 +111,7 @@ Evaluation is conducted on the **untouched 25% holdout set**:
 |---|---|---|---|---|
 | Amendment 1 | 2026-12-16 | `prereg-v1.1` (follows `1f82642`) | Added `EXTEND` inconclusive outcome; designated single primary confirmatory hypothesis (Module F BTC 15m executable taker) and single `GO` CI criterion; added Christmas/New Year holiday & volatility regime reporting; fixed mechanical data-quality exclusion rules; mandated executable-price profitability evaluation; added `docs/verification.md`. | Eliminate post-hoc decision ambiguity, prevent underpowered premature `STOP` calls, prevent mid-price profitability bias, and guard against generalizing holiday-regime anomalies before any analysis begins. |
 | Amendment 2 | 2026-12-16 | `prereg-v1.2` (follows `a550187`) | Defined frozen Phase 2 discovery cutoff (`T_freeze = 2026-12-16T21:00:00Z`, ~22.5h) and NEW untouched forward holdout (`recv_ts_ns > T_freeze`), physically enforced in code. | User approved proceeding with Phase 2 offline research & simulation on the ~22.5h sample while recording continues; forward holdout preserves strict out-of-sample integrity for any future promotion test. |
+| Operational Provenance 1 (`POST-HOC`) | 2026-12-17 | Follows `9ec7523` | Added Recorder Provenance Log covering pre-B2 runs through `04959d0a` (`2026-12-17T02:40:37Z` clean stop) and Phase B2 cutover (`9ec7523`); logged `C3` Module J `N_req` target reconciliation (`4,900` binary / `19,623` ROI vs `400` dashboard pilot bar). No hypothesis, exclusion rule, or holdout threshold altered. | Document software/latency regime transition cleanly for Phase B2 deployment during live forward-holdout collection and clarify power-target arithmetic without changing confirmatory criteria. |
 
 *(Note: `prereg-v1.1` is an annotated Git tag pointing directly to the frozen commit hash of this amendment; because a SHA-1 commit hash depends on file bytes, run `git rev-parse prereg-v1.1` to verify the exact frozen hash.)*
 
@@ -163,3 +164,22 @@ Executed prior to any Phase 2 model fitting or experiment runs:
 2. **Sample-Size & Promotion Honesty**:
    - A 22.5-hour discovery sample ($N \le 59$ resolved windows) is severely underpowered relative to Module J ($N_{\text{req}} \approx 400+$ independent markets for a 2 pp edge) and overlaps a single calendar day.
    - Consequently, results on this discovery window validate the Phase 2 simulation/research pipeline and test whether obvious structural costs dominate, **but cannot satisfy the `GO` promotion gate alone** without sufficient forward holdout data and completion of [docs/verification.md](verification.md).
+
+### Operational Provenance & Power Reconciliation — 2026-12-17 (`POST-HOC`)
+
+Approved after [Phase A Code Review](code_review.md) (`2d2812a`) and Phase B1/B2 verification without altering any pre-registered hypothesis, exclusion rule, holdout freeze timestamp (`T_freeze`), or `GO/PIVOT/EXTEND/STOP` threshold:
+
+1. **Module J `N_req` Reconciliation (`C3`)**:
+   - `config/default.yaml` (`power_target_markets = 400`) and Amendment 2 (`N_req >= 400`) function solely as an operational UI readiness heuristic (~4.2 days of 15m windows).
+   - For formal statistical power (80% power, $\alpha = 0.05$ two-sided) to detect a $+2\text{ pp}$ (`0.02`) edge at baseline $p = 0.50$, the binary outcome formula (`required_sample_size_binary`) yields **$N_{\text{req}} = 4,900$** independent bets (`4,906` exact), and the net-ROI formula (`required_sample_size_roi` at $\text{SD}_{\text{ROI}} \approx 1.0$) yields **$N_{\text{req}} \approx 19,623$**. Formal power/futility reporting uses exact `required_sample_size_roi` / `required_sample_size_binary` in [stats.py](../src/plopp/research/stats.py).
+
+---
+
+## Recorder Provenance Log
+
+Every deployment or configuration shift affecting live feed ingestion, timestamps, or latency must be recorded here. Future analyses evaluating latency or data-quality exclusion rates across the forward holdout (`recv_ts_ns > 2026-12-16T21:00:00Z`) MUST report pre-B2 and post-B2 regimes cleanly.
+
+| Regime / Run Window (UTC) | Git Commit / Ref | Region & Host | Scope & Recorder Changes | Raw Data / Schema / Latency Impact |
+| :--- | :--- | :--- | :--- | :--- |
+| `2026-12-15T22:42Z` – `2026-12-17T02:40:37Z` (incl. `c1061491`, `04959d0a` clean stop) | Pre-B2 (`v0` – `726f372`) | `eu-north-se-local` (Windows 11, `w32tm`) | Milestone 1 BTC 15m + Binance `BTCUSDT`; inline CLOB REST resyncs, per-item batch top-check, `5s` Parquet flush. | **No schema impact.** Exhibited spurious `book_integrity_mismatch` counts (`99.87%` of gaps), CLOB WS `recv_ts_ns` tails up to `29.9s`, and Windows `w32tm` drift probes (`>100ms` on ~19% of probes). Retain mechanical Amendment 1 §4 exclusions. |
+| From `2026-12-17T02:42Z` onwards (Restart onto Phase B2) | `9ec7523` (+ docs provenance commit) | `eu-north-se-local` (Windows 11, isolated dashboard subprocess) | Deployed Phase B2 (`9d4567d`..`9ec7523`): post-batch CLOB top validation & async REST resync (`C1`), keepalive vs data-stall timeout (`H2`), bounded Binance buffer & frame guards (`M2`), disconnect `gap_duration_ms` (`C4`), `QueueFull` gap markers + `60s`/`5000` Parquet batching (`H8`, `H1`, `O4`), task supervision + OS PID lock (`C5`, `M1`), Gamma `closed` vs `pending_resolution` & bounded poll (`H7`). | **Zero Parquet/SQLite schema break** (added index queries & `mark_market_resolution_status` only). Eliminates inline REST `recv_ts_ns` stalls & false `book_integrity_mismatch` storms; sets `flush_interval_seconds=60s` (`~90%+` fewer Parquet files); isolates dashboard into separate OS process (`O2`, `M5`). |
