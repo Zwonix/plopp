@@ -60,6 +60,19 @@ class FeedStats:
             return 0.0
         return max(0.0, time.monotonic() - self.disconnected_since_mono)
 
+    def disconnect_gap_ms(self, now_ts_ns: int, connected_at_mono: float | None = None, floor_ms: float | None = None) -> float | None:
+        """Compute duration in ms since last received message (for timeout/disconnect gap rows)."""
+        elapsed_ms: float | None = None
+        if self.last_msg_ts_ns is not None and now_ts_ns >= self.last_msg_ts_ns:
+            elapsed_ms = (now_ts_ns - self.last_msg_ts_ns) / 1_000_000.0
+        elif connected_at_mono is not None:
+            elapsed_ms = max(0.0, (time.monotonic() - connected_at_mono) * 1000.0)
+        if elapsed_ms is None:
+            return round(floor_ms, 2) if floor_ms is not None else None
+        if floor_ms is not None:
+            elapsed_ms = max(elapsed_ms, floor_ms)
+        return round(elapsed_ms, 2)
+
 
 class ExponentialBackoff:
     """Jittered exponential backoff helper."""

@@ -72,6 +72,7 @@ class PolymarketClobFeed:
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._subscribed_ids: set[str] = set()
         self._seq = 0
+        self.malformed_frames = 0
         self._resync_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=512)
         self._pending_resyncs: set[str] = set()
         self._asset_locks: dict[str, asyncio.Lock] = {}
@@ -584,15 +585,20 @@ class PolymarketClobFeed:
                                 msg = await ws.receive(timeout=recv_timeout)
                             except TimeoutError:
                                 self.stats.gap_count += 1
+                                t_ns, _ = now_ns()
+                                gap_ms = self.stats.disconnect_gap_ms(
+                                    t_ns, connected_at_mono=connected_at, floor_ms=recv_timeout * 1000.0
+                                )
                                 await record_gap_event(
                                     self._writer,
                                     self._db,
                                     feed="polymarket_clob",
                                     stream="ws",
                                     reason="heartbeat_timeout",
+                                    gap_duration_ms=gap_ms,
                                     details=f"no frames for {recv_timeout}s",
                                 )
-                                log.warning("polymarket_clob_heartbeat_timeout")
+                                log.warning("polymarket_clob_heartbeat_timeout", gap_duration_ms=gap_ms)
                                 break
 
                             if msg.type == aiohttp.WSMsgType.TEXT:
@@ -614,26 +620,43 @@ class PolymarketClobFeed:
                                         log.warning("polymarket_clob_data_stall_timeout", idle_s=round(idle_s, 1))
                                         break
                                     continue
+                                try:
+                                    events = normalize_ws_payload(msg.data)
+                                except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                                    self.malformed_frames += 1
+                                    log.warning("clob_malformed_ws_json", error=str(exc))
+                                    continue
                                 self.stats.last_msg_ts_ns = recv_ts_ns
                                 self.stats.last_data_msg_ts_ns = recv_ts_ns
                                 last_data_mono = time.monotonic()
                                 self.stats.total_messages += 1
                                 if (time.monotonic() - connected_at) > 60.0:
                                     backoff.reset()
-                                for ev in normalize_ws_payload(msg.data):
-                                    await self._handle_event(ev, recv_ts_ns, mono_ns)
+                                for ev in events:
+                                    try:
+                                        await self._handle_event(ev, recv_ts_ns, mono_ns)
+                                    except (KeyError, TypeError, ValueError) as exc:
+                                        self.malformed_frames += 1
+                                        log.warning(
+                                            "clob_malformed_ws_event",
+                                            event_type=ev.get("event_type"),
+                                            error=str(exc),
+                                        )
                             elif msg.type in (
                                 aiohttp.WSMsgType.CLOSE,
                                 aiohttp.WSMsgType.CLOSED,
                                 aiohttp.WSMsgType.ERROR,
                             ):
                                 self.stats.gap_count += 1
+                                t_ns, _ = now_ns()
+                                gap_ms = self.stats.disconnect_gap_ms(t_ns, connected_at_mono=connected_at)
                                 await record_gap_event(
                                     self._writer,
                                     self._db,
                                     feed="polymarket_clob",
                                     stream="ws",
                                     reason="ws_closed",
+                                    gap_duration_ms=gap_ms,
                                     details=f"msg_type={msg.type.name}",
                                 )
                                 break
@@ -650,15 +673,18 @@ class PolymarketClobFeed:
                     RuntimeError,
                 ) as exc:
                     self.stats.gap_count += 1
+                    t_ns, _ = now_ns()
+                    gap_ms = self.stats.disconnect_gap_ms(t_ns)
                     await record_gap_event(
                         self._writer,
                         self._db,
                         feed="polymarket_clob",
                         stream="ws",
                         reason="ws_exception",
+                        gap_duration_ms=gap_ms,
                         details=str(exc),
                     )
-                    log.warning("polymarket_clob_ws_error", error=str(exc))
+                    log.warning("polymarket_clob_ws_error", error=str(exc), gap_duration_ms=gap_ms)
                 finally:
                     if ping_task is not None:
                         ping_task.cancel()

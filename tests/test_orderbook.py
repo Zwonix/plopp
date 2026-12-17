@@ -143,3 +143,19 @@ def test_l2_orderbook_property_invariants() -> None:
             assert book.mid_price() is None
             assert book.spread() is None
 
+
+def test_binance_buffer_cap_and_polymarket_empty_local_mismatch() -> None:
+    """Verify M2 bounded Binance buffer prevents OOM and empty-local bid mismatch is flagged."""
+    bb = BinanceOrderBook("BTCUSDT", max_buffer_size=5)
+    for idx in range(12):
+        bb.buffer_depth_update({"U": 100 + idx, "u": 100 + idx, "b": [], "a": []})
+    assert len(bb._buffer) == 5
+    assert bb.buffer_overflows > 0
+    assert bb.apply_rest_snapshot(last_update_id=99, bids=[(50000.0, 1.0)], asks=[(50001.0, 1.0)]) == "buffer_gap"
+
+    pb = PolymarketBook("tok-empty")
+    pb.apply_book_snapshot(bids=[], asks=[(0.55, 10.0)])
+    err = pb.validate_top_of_book(reported_best_bid=0.45, reported_best_ask=0.55)
+    assert err is not None and "best_bid_mismatch(local=None" in err
+
+

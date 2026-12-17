@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(slots=True)
@@ -136,17 +138,13 @@ class PolymarketBook:
         eps = 1e-9
         local_bb = self.book.best_bid()
         local_ba = self.book.best_ask()
-        if (
-            reported_best_bid is not None
-            and local_bb is not None
-            and abs(local_bb - reported_best_bid) > eps
+        if reported_best_bid is not None and (
+            local_bb is None or abs(local_bb - reported_best_bid) > eps
         ):
             self.synced = False
             return f"best_bid_mismatch(local={local_bb},reported={reported_best_bid})"
-        if (
-            reported_best_ask is not None
-            and local_ba is not None
-            and abs(local_ba - reported_best_ask) > eps
+        if reported_best_ask is not None and (
+            local_ba is None or abs(local_ba - reported_best_ask) > eps
         ):
             self.synced = False
             return f"best_ask_mismatch(local={local_ba},reported={reported_best_ask})"
@@ -197,19 +195,24 @@ class PolymarketBook:
 class BinanceOrderBook:
     """Binance Spot L2 order book implementing the official REST + WS buffered sync protocol."""
 
-    def __init__(self, symbol: str) -> None:
+    def __init__(self, symbol: str, max_buffer_size: int = 10_000) -> None:
         self.symbol = symbol
         self.book = L2OrderBook()
         self.synced = False
         self.last_update_id: int = 0
-        self._buffer: list[dict] = []
+        self._max_buffer_size = max(1, max_buffer_size)
+        self._buffer: deque[dict[str, Any]] = deque(maxlen=self._max_buffer_size)
+        self.buffer_overflows: int = 0
 
     def reset(self) -> None:
         self.synced = False
         self.last_update_id = 0
         self._buffer.clear()
+        self.buffer_overflows = 0
 
-    def buffer_depth_update(self, event: dict) -> None:
+    def buffer_depth_update(self, event: dict[str, Any]) -> None:
+        if len(self._buffer) >= self._max_buffer_size:
+            self.buffer_overflows += 1
         self._buffer.append(event)
 
     def apply_rest_snapshot(
@@ -224,8 +227,11 @@ class BinanceOrderBook:
         Returns:
             "synced" on success (including when buffer had no post-snapshot events yet)
             "snapshot_too_old" if earliest buffered event already jumped past last_update_id + 1
-            "buffer_gap" if buffered events themselves contain an internal sequence gap
+            "buffer_gap" if buffered events overflowed or contain an internal sequence gap
         """
+        if self.buffer_overflows > 0:
+            self.buffer_overflows = 0
+            return "buffer_gap"
         kept = [ev for ev in self._buffer if int(ev["u"]) > last_update_id]
         if kept:
             first = kept[0]
@@ -250,7 +256,7 @@ class BinanceOrderBook:
                 return "buffer_gap"
         return "synced"
 
-    def apply_depth_update(self, event: dict) -> SequenceGap | None:
+    def apply_depth_update(self, event: dict[str, Any]) -> SequenceGap | None:
         """Apply a Binance depthUpdate payload (`U`, `u`, `b`, `a`).
 
         Returns SequenceGap (and marks unsynced) if U > last_update_id + 1.

@@ -256,3 +256,90 @@ async def test_h2_pong_keepalive_does_not_mask_data_stall(tmp_data_dir):
         await db.close()
         await runner.cleanup()
 
+
+@pytest.mark.asyncio
+async def test_m2_and_c4_malformed_ws_frames_survive_and_timeout_records_duration(tmp_data_dir):
+    """Malformed frames must not disconnect WS; heartbeat_timeout and ws_closed record gap_duration_ms."""
+    conn_count = 0
+
+    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+        nonlocal conn_count
+        conn_count += 1
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        if conn_count == 1:
+            # Bad JSON, bad payload fields, then a valid aggTrade, then go silent to trigger heartbeat_timeout
+            await ws.send_str("{broken-json")
+            await ws.send_str(json.dumps({"stream": "btcusdt@aggTrade", "data": {"e": "aggTrade", "s": "BTCUSDT"}}))
+            await ws.send_str(
+                json.dumps(
+                    {
+                        "stream": "btcusdt@aggTrade",
+                        "data": {
+                            "e": "aggTrade",
+                            "E": 2000,
+                            "s": "BTCUSDT",
+                            "a": 10,
+                            "p": "50000",
+                            "q": "0.1",
+                            "f": 1,
+                            "l": 1,
+                            "T": 2000,
+                            "m": False,
+                        },
+                    }
+                )
+            )
+            await asyncio.sleep(0.5)
+        else:
+            await ws.close()
+        return ws
+
+    async def depth_handler(_request: web.Request) -> web.Response:
+        return web.json_response({"lastUpdateId": 10, "bids": [["50000", "1"]], "asks": [["50001", "1"]]})
+
+    app = web.Application()
+    app.router.add_get("/stream", ws_handler)
+    app.router.add_get("/api/v3/depth", depth_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    db = MetadataDB(tmp_data_dir / "meta.sqlite")
+    await db.connect()
+    writer = ParquetBatchWriter(tmp_data_dir / "raw", StorageConfig(batch_size=10, flush_interval_seconds=0.1))
+    writer.start()
+
+    try:
+        cfg = BinanceConfig(
+            ws_base_url=f"ws://127.0.0.1:{port}",
+            rest_base_url=f"http://127.0.0.1:{port}",
+            heartbeat_timeout_seconds=0.12,
+            snapshot_emit_interval_seconds=5.0,
+        )
+        async with aiohttp.ClientSession() as session:
+            feed = BinanceSpotFeed(config=cfg, session=session, db=db, writer=writer)
+            task = asyncio.create_task(feed.run())
+            deadline = asyncio.get_running_loop().time() + 4.0
+            while conn_count < 2 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.03)
+            await asyncio.sleep(0.08)
+            feed.stop()
+            await asyncio.wait_for(task, timeout=2.0)
+
+        assert feed.malformed_frames == 2
+        assert feed.stats.total_messages >= 1  # valid trade arrived after malformed frames without disconnect!
+        async with db.conn.execute("SELECT reason, gap_duration_ms FROM gap_events") as cur:
+            gaps = [dict(r) for r in await cur.fetchall()]
+        hb = [g for g in gaps if g["reason"] == "heartbeat_timeout"]
+        wc = [g for g in gaps if g["reason"] == "ws_closed"]
+        assert hb and hb[0]["gap_duration_ms"] is not None and hb[0]["gap_duration_ms"] >= 100.0
+        assert wc and wc[0]["gap_duration_ms"] is not None
+    finally:
+        await writer.close()
+        await db.close()
+        await runner.cleanup()
+
+

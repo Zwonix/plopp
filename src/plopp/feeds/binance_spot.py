@@ -77,6 +77,7 @@ class BinanceSpotFeed:
         self._seq_trade = 0
         self._seq_snap = 0
         self._resync_in_progress = False
+        self.malformed_frames = 0
 
     @property
     def orderbook(self) -> BinanceOrderBook:
@@ -109,7 +110,7 @@ class BinanceSpotFeed:
                             await asyncio.sleep(0.5 * attempt)
                             continue
                         payload = await resp.json()
-                except Exception as exc:
+                except (aiohttp.ClientError, OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
                     log.warning("binance_rest_depth_error", error=str(exc), attempt=attempt)
                     await asyncio.sleep(0.5 * attempt)
                     continue
@@ -297,7 +298,13 @@ class BinanceSpotFeed:
 
     async def _periodic_snapshot_loop(self) -> None:
         while not self._stop_event.is_set():
-            await asyncio.sleep(self._cfg.snapshot_emit_interval_seconds)
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=self._cfg.snapshot_emit_interval_seconds
+                )
+                break
+            except TimeoutError:
+                pass
             self._emit_periodic_snapshot()
 
     async def run(self) -> None:
@@ -346,54 +353,82 @@ class BinanceSpotFeed:
                         while not self._stop_event.is_set():
                             try:
                                 msg = await ws.receive(timeout=self._cfg.heartbeat_timeout_seconds)
-                            except asyncio.TimeoutError:
+                            except TimeoutError:
                                 self.stats.gap_count += 1
+                                t_ns, _ = now_ns()
+                                gap_ms = self.stats.disconnect_gap_ms(
+                                    t_ns,
+                                    connected_at_mono=connected_at,
+                                    floor_ms=self._cfg.heartbeat_timeout_seconds * 1000.0,
+                                )
                                 await record_gap_event(
                                     self._writer,
                                     self._db,
                                     feed="binance_spot",
                                     stream="ws",
                                     reason="heartbeat_timeout",
+                                    gap_duration_ms=gap_ms,
                                     details=f"no frames for {self._cfg.heartbeat_timeout_seconds}s",
                                 )
-                                log.warning("binance_spot_heartbeat_timeout")
+                                log.warning("binance_spot_heartbeat_timeout", gap_duration_ms=gap_ms)
                                 break
 
                             if msg.type == aiohttp.WSMsgType.TEXT:
                                 recv_ts_ns, mono_ns = now_ns()
+                                try:
+                                    await self._handle_message(msg.data, recv_ts_ns, mono_ns)
+                                except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                                    self.malformed_frames += 1
+                                    log.warning("binance_malformed_ws_frame", error=str(exc))
+                                    continue
                                 self.stats.last_msg_ts_ns = recv_ts_ns
+                                self.stats.last_data_msg_ts_ns = recv_ts_ns
                                 self.stats.total_messages += 1
                                 if (time.monotonic() - connected_at) > 60.0:
                                     backoff.reset()
-                                await self._handle_message(msg.data, recv_ts_ns, mono_ns)
                             elif msg.type in (
                                 aiohttp.WSMsgType.CLOSE,
                                 aiohttp.WSMsgType.CLOSED,
                                 aiohttp.WSMsgType.ERROR,
                             ):
                                 self.stats.gap_count += 1
+                                t_ns, _ = now_ns()
+                                gap_ms = self.stats.disconnect_gap_ms(t_ns, connected_at_mono=connected_at)
                                 await record_gap_event(
                                     self._writer,
                                     self._db,
                                     feed="binance_spot",
                                     stream="ws",
                                     reason="ws_closed",
+                                    gap_duration_ms=gap_ms,
                                     details=f"msg_type={msg.type.name}",
                                 )
                                 break
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:
+                except (
+                    aiohttp.ClientError,
+                    OSError,
+                    TimeoutError,
+                    json.JSONDecodeError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    RuntimeError,
+                ) as exc:
                     self.stats.gap_count += 1
+                    t_ns, _ = now_ns()
+                    gap_ms = self.stats.disconnect_gap_ms(t_ns)
                     await record_gap_event(
                         self._writer,
                         self._db,
                         feed="binance_spot",
                         stream="ws",
                         reason="ws_exception",
+                        gap_duration_ms=gap_ms,
                         details=str(exc),
                     )
-                    log.warning("binance_spot_ws_error", error=str(exc))
+                    log.warning("binance_spot_ws_error", error=str(exc), gap_duration_ms=gap_ms)
                 finally:
                     if sync_task is not None and not sync_task.done():
                         sync_task.cancel()
@@ -407,7 +442,7 @@ class BinanceSpotFeed:
                     delay = backoff.next_delay()
                     try:
                         await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         pass
         finally:
             snap_task.cancel()
