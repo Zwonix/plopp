@@ -12,9 +12,17 @@ from typer.testing import CliRunner
 
 from plopp.cli import app as cli_app
 from plopp.config import StorageConfig
+from plopp.dashboard.quality import _latest_parquet_rows
 from plopp.replay.replayer import MarketDataReplayer
 from plopp.research.pit_reader import PointInTimeReader
-from plopp.storage.compaction import PartitionDigest, compact_closed_partitions
+from plopp.storage.backup import create_backup
+from plopp.storage.compaction import (
+    CompactionAlreadyRunningError,
+    CompactionLock,
+    PartitionDigest,
+    compact_closed_hours,
+    compact_closed_partitions,
+)
 from plopp.storage.parquet_writer import ParquetBatchWriter
 
 
@@ -182,3 +190,104 @@ def test_cli_compact_dry_run_command(tmp_path: Path):
     assert res.exit_code == 0
     assert "dry_run:" in res.stdout
     assert "2 -> 1 files" in res.stdout
+
+
+@pytest.mark.asyncio
+async def test_hourly_compaction_dashboard_order_day_rollover_lock_and_prebackup(tmp_path: Path):
+    """Verify closed hours compact safely, keep live part files first, and roll cleanly into daily files."""
+    raw_dir = tmp_path / "raw"
+    # Build simulated "today" = 2026-12-20T05:20:00Z with parts stamped 02Z (old), 03Z (too recent), and 05Z (active)
+    sim_now = dt.datetime(2026, 12, 20, 5, 20, 0, tzinfo=dt.UTC)
+    day_str = "2026-12-20"
+    part_dir = raw_dir / "source=polymarket" / "table=polymarket_trades" / f"date={day_str}"
+    part_dir.mkdir(parents=True, exist_ok=True)
+
+    writer = ParquetBatchWriter(raw_dir, StorageConfig(batch_size=1, flush_interval_seconds=60.0))
+
+    def _emit_at(hh: int, idx: int, recv_s_offset: int, age_s: float) -> None:
+        base_ts_ns = int(dt.datetime(2026, 12, 20, hh, 1, idx, tzinfo=dt.UTC).timestamp()) * 1_000_000_000 + recv_s_offset
+        before = set(part_dir.glob("*.parquet"))
+        writer._write_partition_batch(
+            ("polymarket", "polymarket_trades", day_str),
+            [
+                {
+                    "recv_ts_ns": base_ts_ns,
+                    "monotonic_ns": hh * 100 + idx,
+                    "exchange_ts_ms": base_ts_ns // 1_000_000,
+                    "local_seq": hh * 100 + idx,
+                    "market_slug": "btc-updown-15m-hr",
+                    "condition_id": "0x1",
+                    "asset_id": "1",
+                    "outcome": "Up",
+                    "side": "BUY",
+                    "price": 0.55 + idx * 0.01,
+                    "size": 10.0,
+                    "fee_rate_bps": 0.0,
+                }
+            ],
+        )
+        created = (set(part_dir.glob("*.parquet")) - before).pop()
+        target = part_dir / f"part-20261220T{hh:02d}01{idx:02d}Z-testrun-{idx:06d}.parquet"
+        os.replace(created, target)
+        mt = sim_now.timestamp() - age_s
+        os.utime(target, (mt, mt))
+
+    # Hour 02: 3 files aged 400s (>300s) -> eligible
+    for i in range(3):
+        _emit_at(2, i, i, age_s=400.0)
+    # Hour 03: 2 files aged 120s (<300s) -> skipped too_recent
+    for i in range(2):
+        _emit_at(3, i, i, age_s=120.0)
+    # Hour 05: active hour aged 5s -> skipped active_hour
+    _emit_at(5, 0, 0, age_s=5.0)
+
+    hr_res = compact_closed_hours(raw_dir, min_age_seconds=300.0, now_utc=sim_now)
+    by_scope = {r.date: r for r in hr_res}
+    assert by_scope["2026-12-20T02"].status == "compacted"
+    assert by_scope["2026-12-20T02"].files_before == 3
+    assert by_scope["2026-12-20T02"].files_after == 1
+    assert by_scope["2026-12-20T03"].reason == "too_recent"
+    assert by_scope["2026-12-20T05"].reason == "active_hour"
+
+    # Second pass skips compacted hour cleanly
+    hr_res2 = compact_closed_hours(raw_dir, min_age_seconds=300.0, now_utc=sim_now)
+    assert {r.date: r.reason for r in hr_res2}["2026-12-20T02"] == "already_compacted"
+
+    # Dashboard _latest_parquet_rows must still read latest live part (hour 05) first!
+    tail_rows = _latest_parquet_rows(raw_dir, "polymarket", "polymarket_trades", max_files=1, max_rows=10)
+    assert len(tail_rows) == 1
+    assert tail_rows[0]["local_seq"] == 500
+
+    # Replay & PointInTimeReader still see all 6 events in order
+    replayer = MarketDataReplayer(raw_dir, date_filter=day_str)
+    events = [ev async for ev in replayer.stream(speed=0.0)]
+    assert len(events) == 6
+    assert [ev.recv_ts_ns for ev in events] == sorted(ev.recv_ts_ns for ev in events)
+
+    # Next day rollover + backup auto-compacts mixed hour-* + part-* into single compact-2026-12-20-0000.parquet
+    next_day = dt.datetime(2026, 12, 21, 0, 5, 0, tzinfo=dt.UTC)
+    day_res = compact_closed_partitions(raw_dir, min_age_seconds=120.0, now_utc=next_day)
+    assert len(day_res) == 1
+    assert day_res[0].status == "compacted"
+    assert day_res[0].files_before == 4  # 1 hour-02 + 2 part-03 + 1 part-05
+    assert day_res[0].files_after == 1
+    assert day_res[0].rows == 6
+
+    # CompactionLock rejects concurrent compaction
+    lock_path = tmp_path / ".compact.lock"
+    with (
+        CompactionLock(lock_path),
+        pytest.raises(CompactionAlreadyRunningError),
+        CompactionLock(lock_path),
+    ):
+        pass
+
+    # Pre-backup hook archives cleanly
+    bdir = tmp_path / "backups"
+    archive = create_backup(
+        raw_dir=raw_dir,
+        metadata_db_path=tmp_path / "missing.sqlite",
+        backup_dir=bdir,
+        target_date=day_str,
+    )
+    assert archive.exists()

@@ -11,6 +11,11 @@ from pathlib import Path
 
 import structlog
 
+from plopp.storage.compaction import (
+    CompactionAlreadyRunningError,
+    compact_closed_partitions,
+)
+
 log = structlog.get_logger(__name__)
 
 
@@ -59,11 +64,18 @@ def create_backup(
     experiments_db_path: Path | None = None,
     target_date: str | None = None,
     keep_last: int | None = None,
+    compact_before_backup: bool = True,
 ) -> Path:
     """Create a .tar.gz backup of closed UTC partitions + consistent SQLite backups.
 
-    Never modifies or deletes raw Parquet files. Uses POSIX forward slashes in tar headers.
+    Never modifies or deletes raw Parquet data rows. Uses POSIX forward slashes in tar headers.
     """
+    if compact_before_backup and raw_dir.exists():
+        try:
+            compact_closed_partitions(raw_dir, target_date=target_date)
+        except (CompactionAlreadyRunningError, OSError, ValueError, RuntimeError) as exc:
+            log.warning("pre_backup_compaction_skipped", error=str(exc))
+
     backup_dir.mkdir(parents=True, exist_ok=True)
     today_utc = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d")
     stamp = target_date or today_utc

@@ -21,7 +21,12 @@ from plopp.dashboard.quality import (
 from plopp.recorder import RecorderOrchestrator
 from plopp.replay.replayer import MarketDataReplayer
 from plopp.storage.backup import create_backup, run_daily_backup_loop
-from plopp.storage.compaction import compact_closed_partitions
+from plopp.storage.compaction import (
+    CompactionResult,
+    compact_closed_hours,
+    compact_closed_partitions,
+    run_compaction_loop,
+)
 from plopp.telemetry.logging import configure_logging
 
 app = typer.Typer(
@@ -190,32 +195,10 @@ def backup(
     typer.echo(f"Backup written to {archive}")
 
 
-@app.command()
-def compact(
-    config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to YAML config file.")] = None,
-    date: Annotated[
-        str | None,
-        typer.Option("--date", help="Specific closed UTC date partition (YYYY-MM-DD)."),
-    ] = None,
-    dry_run: Annotated[
-        bool,
-        typer.Option("--dry-run", help="Report eligible partitions without modifying any files."),
-    ] = False,
-    force: Annotated[
-        bool,
-        typer.Option("--force", help="Re-compact already compacted closed partitions."),
-    ] = False,
-) -> None:
-    """Losslessly compact small Parquet files in closed UTC date partitions."""
-    cfg = load_config(config)
-    configure_logging(cfg.log_level, cfg.log_format)
-    results = compact_closed_partitions(
-        cfg.raw_data_dir,
-        target_date=date,
-        dry_run=dry_run,
-        force=force,
-    )
+def _echo_compaction_results(results: list[CompactionResult], label: str) -> None:
     compacted = [r for r in results if r.status in ("compacted", "dry_run")]
+    if not compacted:
+        return
     total_before = sum(r.bytes_before for r in compacted)
     total_after = sum(r.bytes_after for r in compacted)
     files_before = sum(r.files_before for r in compacted)
@@ -229,9 +212,75 @@ def compact(
         )
     freed_mb = (total_before - total_after) / (1024 * 1024)
     typer.echo(
-        f"Summary: {len(compacted)} partitions ({files_before} -> {files_after} files), "
+        f"Summary ({label}): {len(compacted)} scopes ({files_before} -> {files_after} files), "
         f"{freed_mb:.2f} MB saved."
     )
+
+
+@app.command()
+def compact(
+    config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to YAML config file.")] = None,
+    date: Annotated[
+        str | None,
+        typer.Option("--date", help="Specific UTC date partition (YYYY-MM-DD)."),
+    ] = None,
+    hourly: Annotated[
+        bool,
+        typer.Option("--hourly/--no-hourly", help="Also compact finished past UTC hours of today."),
+    ] = True,
+    watch: Annotated[
+        bool,
+        typer.Option("--watch", help="Run continuously in background compacting past hours and closed days."),
+    ] = False,
+    interval: Annotated[
+        float,
+        typer.Option("--interval", help="Seconds between passes in --watch mode (default: 1800s)."),
+    ] = 1800.0,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Report eligible scopes without modifying any files."),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-compact already compacted closed scopes."),
+    ] = False,
+) -> None:
+    """Losslessly compact small Parquet files across closed UTC days and past intraday hours."""
+    cfg = load_config(config)
+    configure_logging(cfg.log_level, cfg.log_format)
+    if watch:
+        typer.echo(f"Starting compaction daemon every {interval:.0f}s (hourly={hourly}, Ctrl+C to stop)...")
+        try:
+            asyncio.run(
+                run_compaction_loop(
+                    cfg.raw_data_dir,
+                    interval_seconds=interval,
+                    include_hours=hourly,
+                    run_immediately=True,
+                )
+            )
+        except KeyboardInterrupt:
+            pass
+        return
+
+    day_res = compact_closed_partitions(
+        cfg.raw_data_dir,
+        target_date=date,
+        dry_run=dry_run,
+        force=force,
+    )
+    _echo_compaction_results(day_res, "days")
+
+    if hourly:
+        hr_res = compact_closed_hours(
+            cfg.raw_data_dir,
+            target_date=date,
+            dry_run=dry_run,
+            force=force,
+        )
+        _echo_compaction_results(hr_res, "hours")
+    if not any(r.status in ("compacted", "dry_run") for r in day_res) and not hourly:
+        typer.echo("Summary: 0 partitions needed compaction.")
 
 
 def main() -> None:
