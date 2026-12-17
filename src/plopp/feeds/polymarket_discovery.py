@@ -6,8 +6,9 @@ import asyncio
 import datetime as dt
 import json
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 import structlog
@@ -89,10 +90,11 @@ def parse_gamma_event(event: dict[str, Any], asset: str, timeframe: str, recv_ts
     final_price = event_meta.get("finalPrice")
 
     closed = bool(m.get("closed"))
-    res_status = str(m.get("resolutionStatus") or ("resolved" if closed else "active"))
+    explicit_res = m.get("resolutionStatus") or m.get("umaResolutionStatus")
+    explicit_norm = str(explicit_res).strip().lower() if explicit_res else ""
 
     winning_outcome: str | None = None
-    if (res_status == "resolved" or closed) and len(outcomes) == len(outcome_prices_raw):
+    if (explicit_norm == "resolved" or closed) and len(outcomes) == len(outcome_prices_raw):
         for outcome_name, p_val in zip(outcomes, outcome_prices_raw):
             try:
                 if float(p_val) >= 0.999:
@@ -100,6 +102,15 @@ def parse_gamma_event(event: dict[str, Any], asset: str, timeframe: str, recv_ts
                     break
             except (TypeError, ValueError):
                 continue
+
+    if winning_outcome is not None:
+        res_status = "resolved"
+    elif explicit_norm and explicit_norm != "resolved":
+        res_status = explicit_norm
+    elif closed:
+        res_status = "pending_resolution"
+    else:
+        res_status = "active"
 
     fee_schedule = m.get("feeSchedule")
     return {
@@ -171,6 +182,7 @@ class PolymarketDiscovery:
         self._stop_event = asyncio.Event()
         self._known_markets: dict[str, dict[str, Any]] = {}
         self._last_fee_snapshot: dict[str, float] = {}
+        self._last_resolution_poll: dict[str, float] = {}
         self._active_tokens: dict[str, ActiveTokenMeta] = {}
         self._seq = 0
 
@@ -199,7 +211,7 @@ class PolymarketDiscovery:
                 data = await resp.json()
                 if isinstance(data, list) and data:
                     return data[0]
-        except Exception as exc:
+        except (aiohttp.ClientError, OSError, TimeoutError, json.JSONDecodeError, ValueError, TypeError) as exc:
             log.warning("gamma_fetch_error", slug=slug, error=str(exc))
         return None
 
@@ -215,7 +227,7 @@ class PolymarketDiscovery:
                     payload = await resp.json()
                     if isinstance(payload, dict) and payload.get("base_fee") is not None:
                         return float(payload["base_fee"])
-        except Exception as exc:
+        except (aiohttp.ClientError, OSError, TimeoutError, json.JSONDecodeError, ValueError, TypeError) as exc:
             log.warning("clob_fee_rate_error", token_id=token_id, error=str(exc))
         return None
 
@@ -250,6 +262,7 @@ class PolymarketDiscovery:
             "fee_schedule_snapshotted",
             slug=slug,
             fee_type=market.get("fee_type"),
+            fees_enabled=bool(market.get("fees_enabled")),
             clob_base_fee=clob_base_fee,
         )
 
@@ -260,20 +273,26 @@ class PolymarketDiscovery:
             slug = row["slug"]
             self._known_markets[slug] = {
                 "condition_id": row["condition_id"],
+                "market_id": row.get("market_id"),
                 "slug": slug,
                 "asset": row["asset"],
                 "timeframe": row["timeframe"],
                 "question": row["question"],
+                "description": row.get("description") or "",
                 "price_to_beat": row["price_to_beat"],
                 "event_start_time": row["event_start_time"],
                 "resolution_source": row["resolution_source"],
                 "fee_type": row["fee_type"],
+                "fees_enabled": bool(row.get("fees_enabled")),
                 "outcomes": json.loads(row["outcomes_json"]),
                 "clob_token_ids": json.loads(row["clob_token_ids_json"]),
                 "end_date": row["end_date"],
+                "closed": bool(row.get("closed")),
                 "winning_outcome": row["winning_outcome"],
                 "resolution_status": row["resolution_status"],
                 "tick_size": row["tick_size"],
+                "discovered_ts_ns": row.get("discovered_ts_ns") or 0,
+                "raw_json": row.get("raw_json") or "{}",
             }
         if rows:
             log.info("resumed_unresolved_markets", count=len(rows))
@@ -293,14 +312,32 @@ class PolymarketDiscovery:
             include_next=include_next,
         )
 
-        # Also re-poll any known unresolved markets whose end_date has passed
+        # Re-poll known unresolved markets respecting resolution_poll_seconds and expiry age limit
         slugs_to_poll = [slug for _, slug in candidates]
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        max_poll_age_s = max(0.0, self._cfg.max_unresolved_poll_hours * 3600.0)
         for slug, m in list(self._known_markets.items()):
-            if m.get("winning_outcome") is None and slug not in slugs_to_poll:
-                slugs_to_poll.append(slug)
+            if m.get("winning_outcome") is not None or slug in slugs_to_poll:
+                continue
+            if m.get("resolution_status") == "voided_or_stale":
+                continue
+            end_ts = _parse_iso_ts(m.get("end_date"))
+            if end_ts is not None and (now_wall - end_ts) > max_poll_age_s:
+                m["resolution_status"] = "voided_or_stale"
+                upd_ts, _ = now_ns()
+                cid = str(m.get("condition_id") or "")
+                if cid:
+                    await self._db.mark_market_resolution_status(cid, "voided_or_stale", upd_ts)
+                log.warning("market_marked_voided_or_stale", slug=slug, condition_id=cid)
+                continue
+            last_p = self._last_resolution_poll.get(slug)
+            if last_p is not None and (now_mono - last_p) < self._cfg.resolution_poll_seconds:
+                continue
+            self._last_resolution_poll[slug] = now_mono
+            slugs_to_poll.append(slug)
 
         new_active: dict[str, ActiveTokenMeta] = {}
-        now_wall = time.time()
 
         for slug in slugs_to_poll:
             ev = await self._fetch_event_by_slug(slug)
@@ -309,7 +346,7 @@ class PolymarketDiscovery:
             recv_ts_ns, mono_ns = now_ns()
             try:
                 parsed = parse_gamma_event(ev, self._cfg.asset, self._cfg.timeframe, recv_ts_ns)
-            except Exception as exc:
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
                 log.warning("gamma_parse_error", slug=slug, error=str(exc))
                 continue
 
@@ -424,7 +461,7 @@ class PolymarketDiscovery:
         while not self._stop_event.is_set():
             try:
                 await self.discover_once()
-            except Exception as exc:
+            except (aiohttp.ClientError, OSError, TimeoutError, json.JSONDecodeError, ValueError, KeyError, RuntimeError) as exc:
                 log.error("polymarket_discovery_loop_error", error=str(exc))
 
             try:
@@ -432,5 +469,5 @@ class PolymarketDiscovery:
                     self._stop_event.wait(),
                     timeout=self._cfg.discovery_poll_seconds,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass

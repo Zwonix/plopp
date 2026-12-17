@@ -21,6 +21,7 @@ class PolymarketConfig(BaseModel):
     pre_subscribe_lead_seconds: float = 120.0
     post_expiry_grace_seconds: float = 90.0
     resolution_poll_seconds: float = 30.0
+    max_unresolved_poll_hours: float = 72.0
     fee_snapshot_interval_seconds: float = 86400.0
     ping_interval_seconds: float = 10.0
     heartbeat_timeout_seconds: float = 25.0

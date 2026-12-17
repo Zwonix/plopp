@@ -221,12 +221,26 @@ class MetadataDB:
         )
         await self.conn.commit()
 
+    async def mark_market_resolution_status(
+        self, condition_id: str, resolution_status: str, updated_ts_ns: int
+    ) -> None:
+        await self.conn.execute(
+            """
+            UPDATE markets
+            SET resolution_status = ?, updated_ts_ns = ?
+            WHERE condition_id = ?
+            """,
+            (resolution_status, updated_ts_ns, condition_id),
+        )
+        await self.conn.commit()
+
     async def get_unresolved_markets(self) -> list[dict[str, Any]]:
-        """Used on startup/crash-resume to continue polling unresolved markets."""
+        """Used on startup/crash-resume to continue polling unresolved non-voided markets."""
         async with self.conn.execute(
             """
             SELECT * FROM markets
-            WHERE winning_outcome IS NULL OR resolution_status != 'resolved'
+            WHERE (winning_outcome IS NULL OR COALESCE(resolution_status, '') != 'resolved')
+              AND COALESCE(resolution_status, '') != 'voided_or_stale'
             ORDER BY event_start_time ASC
             """
         ) as cur:
