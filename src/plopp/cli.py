@@ -21,6 +21,7 @@ from plopp.dashboard.quality import (
 from plopp.recorder import RecorderOrchestrator
 from plopp.replay.replayer import MarketDataReplayer
 from plopp.storage.backup import create_backup, run_daily_backup_loop
+from plopp.storage.compaction import compact_closed_partitions
 from plopp.telemetry.logging import configure_logging
 
 app = typer.Typer(
@@ -187,6 +188,50 @@ def backup(
         keep_last=keep_last,
     )
     typer.echo(f"Backup written to {archive}")
+
+
+@app.command()
+def compact(
+    config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to YAML config file.")] = None,
+    date: Annotated[
+        str | None,
+        typer.Option("--date", help="Specific closed UTC date partition (YYYY-MM-DD)."),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Report eligible partitions without modifying any files."),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-compact already compacted closed partitions."),
+    ] = False,
+) -> None:
+    """Losslessly compact small Parquet files in closed UTC date partitions."""
+    cfg = load_config(config)
+    configure_logging(cfg.log_level, cfg.log_format)
+    results = compact_closed_partitions(
+        cfg.raw_data_dir,
+        target_date=date,
+        dry_run=dry_run,
+        force=force,
+    )
+    compacted = [r for r in results if r.status in ("compacted", "dry_run")]
+    total_before = sum(r.bytes_before for r in compacted)
+    total_after = sum(r.bytes_after for r in compacted)
+    files_before = sum(r.files_before for r in compacted)
+    files_after = sum(r.files_after for r in compacted)
+    for r in compacted:
+        mb_b = r.bytes_before / (1024 * 1024)
+        mb_a = r.bytes_after / (1024 * 1024)
+        typer.echo(
+            f"{r.status}: {r.source}.{r.table} @ {r.date} | "
+            f"{r.files_before} -> {r.files_after} files | {mb_b:.2f} -> {mb_a:.2f} MB | {r.rows:,} rows"
+        )
+    freed_mb = (total_before - total_after) / (1024 * 1024)
+    typer.echo(
+        f"Summary: {len(compacted)} partitions ({files_before} -> {files_after} files), "
+        f"{freed_mb:.2f} MB saved."
+    )
 
 
 def main() -> None:
