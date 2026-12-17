@@ -42,8 +42,8 @@ class BinanceConfig(BaseModel):
 
 class StorageConfig(BaseModel):
     queue_maxsize: int = 20000
-    batch_size: int = 2000
-    flush_interval_seconds: float = 5.0
+    batch_size: int = 5000
+    flush_interval_seconds: float = 60.0
     compression: str = "zstd"
 
 

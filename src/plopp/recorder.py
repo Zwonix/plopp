@@ -213,6 +213,7 @@ class RecorderOrchestrator:
             self._cfg.raw_data_dir,
             self._cfg.storage,
             run_id=self._run_id,
+            db=db,
         )
         writer.start()
 

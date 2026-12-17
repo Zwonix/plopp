@@ -34,8 +34,8 @@ binance:
 
 storage:
   queue_maxsize: 20000
-  batch_size: 2000
-  flush_interval_seconds: 5.0
+  batch_size: 5000
+  flush_interval_seconds: 60.0
   compression: "zstd"
 
 telemetry:

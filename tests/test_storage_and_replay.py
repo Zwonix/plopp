@@ -320,3 +320,59 @@ async def test_metadata_db_upsert_and_unresolved_resume(tmp_data_dir):
     unresolved_after = await db.get_unresolved_markets()
     assert len(unresolved_after) == 0
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_h8_queue_full_emits_gap_marker_and_o4_fast_close_and_date_cache(tmp_data_dir):
+    """QueueFull must persist parquet_queue_full gap markers to Parquet+SQLite; close must wake instantly."""
+    import time
+
+    raw_dir = tmp_data_dir / "raw"
+    db = MetadataDB(tmp_data_dir / "meta.sqlite")
+    await db.connect()
+    # Long 60s flush interval tests instant stop wakeup + QueueFull gap marker bypass
+    cfg = StorageConfig(queue_maxsize=1, batch_size=10, flush_interval_seconds=60.0)
+    writer = ParquetBatchWriter(raw_dir, cfg, run_id="overflow1", db=db)
+
+    # Test O4 UTC day boundary equivalence
+    t_before = int(dt.datetime(2026, 12, 16, 23, 59, 59, tzinfo=dt.UTC).timestamp()) * 1_000_000_000 + 999_999_999
+    t_after = int(dt.datetime(2026, 12, 17, 0, 0, 0, tzinfo=dt.UTC).timestamp()) * 1_000_000_000
+    assert writer._date_from_ns_cached(t_before) == "2026-12-16"
+    assert writer._date_from_ns_cached(t_after) == "2026-12-17"
+
+    writer.start()
+    row = {
+        "recv_ts_ns": t_after,
+        "monotonic_ns": 1,
+        "exchange_ts_ms": 1,
+        "trade_ts_ms": 1,
+        "local_seq": 1,
+        "symbol": "BTCUSDT",
+        "agg_trade_id": 1,
+        "first_trade_id": 1,
+        "last_trade_id": 1,
+        "price": 50000.0,
+        "quantity": 0.1,
+        "is_buyer_maker": False,
+    }
+    assert writer.enqueue_nowait("binance", "binance_trades", row) is True
+    assert writer.enqueue_nowait("binance", "binance_trades", row) is False
+    assert writer.dropped_rows == 1
+
+    t0 = time.monotonic()
+    await writer.close()
+    assert (time.monotonic() - t0) < 2.0  # Never blocks for 60s flush_interval_seconds
+
+    gap_files = list((raw_dir / "source=system" / "table=system_gap_events").rglob("*.parquet"))
+    assert len(gap_files) == 1
+    df_gaps = pl.read_parquet(str(gap_files[0]))
+    assert df_gaps.height == 1
+    assert df_gaps["reason"][0] == "parquet_queue_full"
+
+    async with db.conn.execute("SELECT reason, feed, stream FROM gap_events") as cur:
+        db_gaps = [dict(r) for r in await cur.fetchall()]
+    await db.close()
+    assert len(db_gaps) == 1
+    assert db_gaps[0]["reason"] == "parquet_queue_full"
+    assert db_gaps[0]["stream"] == "binance_trades"
+
