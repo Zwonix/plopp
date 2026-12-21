@@ -1,13 +1,13 @@
-# Phase 2 Research Report — Offline Simulation (R1 & R2 — PILOT - insufficient sample)
+# Phase 2 Research Report — Offline Simulation (R1, R2, R3 & R4 — PILOT - insufficient sample)
 
 > [!WARNING]
 > **STATUS: `UNDERPOWERED (PILOT - insufficient sample)`**
-> All R1 and R2 results below are **PILOT** runs on `~22.5h` of discovery data (`N_eff <= 35` vs. `N_req = 4,900` independent markets required per Module J for a 2 pp edge at 95% confidence / 80% power). They validate the pipeline and surface structural risks, **not** tradable edge.
+> All R1, R2, R3, and R4 results below are **PILOT** runs on `~22.5h` of discovery data (`N_eff <= 49` vs. `N_req = 4,900` independent markets required per Module J for a 2 pp edge at 95% confidence / 80% power). They validate the pipeline and surface structural risks, **not** tradable edge.
 
-- **Generated (UTC)**: 2026-12-16
+- **Generated (UTC)**: 2026-12-21
 - **Pre-Registration Reference**: [docs/preregistration.md](preregistration.md) (`prereg-v1.2`, freeze cutoff `T_freeze = 2026-12-16T21:00:00Z`)
-- **Code Commit (Latest Research Run)**: `59d6c2c` (discovery freeze `cccbf93`)
-- **Global Trial Counter (`research_out/experiments.sqlite`)**: `27` trials executed (`18` R1 + baselines, `9` R2 — all `PILOT - insufficient sample`)
+- **Code Commit (Latest Research Run)**: `c033645` (discovery freeze `cccbf93`)
+- **Global Trial Counter (`research_out/experiments.sqlite`)**: `58` trials executed (`18` R1 + baselines, `9` R2, `7` R3, `24` R4 queue/rebate runs — all `PILOT - insufficient sample`)
 - **Scope**: Read-only offline replay simulation only. Zero live trading, zero private keys, zero wallet integration.
 
 ---
@@ -157,3 +157,62 @@ On the frozen ~22.5h discovery set (`61` BTC 15m markets total; `49` included, `
   2. **Cost Illusion Late in Window**: Headline taker fee drops from `1.16 pp` at `750s` to `0.15 pp` at `60s` (because `p*(1-p)` shrinks near extremes), **but** realized book-walk slippage explodes at `60s` (`$75.50` on `$900` turnover = `8.4%`) as resting depth disappears.
   3. **Signal-Triggered Selection Bias**: `R2-TRIG` enters almost immediately (`median = 750s`) and loses `-14.49%` (`-$156.22`, pessimistic `-15.47%`), performing **significantly worse** than the market mid-price (`DM p = 0.0177`) and hitting `max_drawdown_breaker` `516` times. Scanning continuously for `|p_model - ask| >= 2%` selects for model overconfidence/noise rather than genuine mispricing.
   4. **No Horizon Passes**: Every horizon with `n_valid >= 10` has a 95% CI spanning zero, `DSR <= 0.014`, unstable 3-block signs, and worse Brier/Log Loss than Polymarket's mid-price.
+
+---
+
+## 7. R3 Study — `UNDERPOWERED (PILOT - insufficient sample)` (Calibration & Favorite-Longshot Bias)
+
+> [!IMPORTANT]
+> **STATUS: `UNDERPOWERED (PILOT - insufficient sample)` — `N_eff = 49` vs. `N_req = 4,900` (`4,851` additional independent markets required for 2 pp binary power).** Promotion eligible: **`False`** (`exploratory_only = True`).
+
+- **Pre-registered Hypotheses Executed**: `7` (`R3-CAL`, `R3-FAV-T300`, `R3-LONG-T300`, `R3-FAV-EXT-T300`, `R3-LONG-EXT-T300`, `R3-FAV-T750`, `R3-LONG-T750`), all registered in `research_out/experiments.sqlite` before execution (`holdout_unlock = False`, `rtt_p50 = 65.41 ms`, `rtt_p95 = 115.38 ms`).
+
+### 7.1 Calibration Curve Across Horizons
+
+| Horizon (`T`) | Valid Obs | ECE | MCE | Brier Score | Cal Slope | Cal Intercept | Mean Bias (95% Clustered CI) | Clustered `p` |
+|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `750s` | `49` | `0.1248` | `0.2625` | `0.2170` | `0.9315` | `0.0317` | `-0.05 pp` `[-13.57, +13.47 pp]` | `0.994` |
+| `300s` | `48` | `0.1422` | `0.3950` | `0.1097` | `0.9848` | `0.0101` | `+0.29 pp` `[-9.43, +10.01 pp]` | `0.953` |
+| `180s` | `42` | `0.0902` | `0.5900` | `0.0847` | `1.0276` | `-0.0301` | `-1.59 pp` `[-10.76, +7.58 pp]` | `0.728` |
+| `60s` | `17` | `0.2277` | `0.7375` | `0.1319` | `0.9113` | `0.1236` | `+8.41 pp` `[-10.32, +27.13 pp]` | `0.355` |
+| **Pooled (`N_eff=49`)** | `156` | `0.0710` | `0.1450` | `0.1391` | `0.9804` | `0.0150` | `+0.56 pp` `[-9.54, +10.66 pp]` | `0.912` |
+
+### 7.2 Pooled Favorite vs. Longshot & Executable Taker Simulations
+
+- **Pooled Favorite (`p_mid >= 0.50`, `156` fills / `49` clusters)**: Mean implied `79.85%`, mean executable ask `80.39%`, realized win rate `76.28%` (Wilson 95% CI `[69.0%, 82.3%]`), net executable ROI **`-7.70%`** (`95% CI [-16.52%, +1.06%]`, `-$600.76` on `$7,800` turnover, `$76.50` fees).
+- **Pooled Longshot (`p_mid < 0.50`, `156` fills / `49` clusters)**: Mean implied `20.16%`, mean executable ask `20.84%`, realized win rate `23.72%` (Wilson 95% CI `[17.7%, 31.0%]`), net executable ROI **`-27.72%`** (`95% CI [-52.40%, -0.71%]`, `-$2,162.32` on `$7,800` turnover, `$308.71` fees).
+
+| Strategy ID | Trades (`N_eff`) | Net ROI | 95% Clustered CI | Net PnL ($) | Fees ($) | Bonf. `p` (`M=11`) | DSR |
+|---|---:|---:|---|---:|---:|---:|---:|
+| `R3-FAV-T300` | 31 | -6.74% | `[-21.02%, +5.74%]` | -75.16 | 8.35 | `1.000` | `0.000` |
+| `R3-LONG-T300` | 37 | -6.15% | `[-63.79%, +62.59%]` | -20.36 | 13.72 | `1.000` | `0.016` |
+| `R3-FAV-EXT-T300` (`>=0.70`) | 24 | -1.51% | `[-15.79%, +10.13%]` | -15.44 | 6.51 | `1.000` | `0.002` |
+| `R3-LONG-EXT-T300` (`<=0.30`) | 27 | -36.36% | `[-104.43%, +55.77%]` | -82.41 | 9.97 | `1.000` | `0.013` |
+| `R3-FAV-T750` | 38 | -7.61% | `[-30.75%, +12.38%]` | -67.57 | 11.12 | `1.000` | `0.002` |
+| `R3-LONG-T750` | 36 | +10.33% | `[-44.40%, +74.63%]` | +34.86 | 11.52 | `1.000` | `0.036` |
+
+- **Svenska & English Summary**: Kalibreringslutningen ligger nära `1,0` (`0,98` poolat) och inga kalibreringsavvikelser eller favorite-longshot-strategier överlever avgifter/slippage (`bonferroni_p = 1,000`, `DSR <= 0,036`). Samplet är starkt underdimensionerat (`49 / 4 900`).
+
+---
+
+## 8. R4 Study — `UNDERPOWERED (PILOT - insufficient sample)` (Maker Feasibility & Queue/Rebate Sensitivity)
+
+> [!WARNING]
+> **STATUS: `UNDERPOWERED (PILOT - insufficient sample)` — `N_eff_max = 11` vs. `N_req = 4,900` (`4,889` additional independent markets needed).** Promotion eligible: **`False`**.
+> **Queue Sensitivity Data Limitation**: `deltas_available = False` (`n_delta_rows = 0` after Option 2 cleanup removed local `polymarket_book_deltas`). Queue depletion falls back gracefully to periodic `polymarket_book_snapshots` resting depth plus `polymarket_trades`; intra-snapshot queue cancellations and additions are unobserved. Because observed trades crossed strictly through quote prices, `optimistic`, `base`, and `pessimistic` queue assumptions produced identical fill counts on these `14` submitted quotes (`optimistic` is ignored for decisions).
+
+- **Setup**: `T = 300s` before expiry, `61` total markets (`48` included, `13` excluded: `clock_drift_gt_100ms=8`, `unsynced_or_missing_book=3`, `feed_gap_gt_5s=2`, `unsynced_or_crossed_book=1`, `unverified_resolution_or_strike=1`). Global trial counter after R4 + rebate sensitivity: `58`.
+
+### 8.1 Decision-Relevant Queue Modes (`base` & `pessimistic`, No Rebates)
+
+| Hypothesis ID | Quotes | Filled (`%`) | Filled WR vs Unfilled WR | `1s` / `5s` / `30s` Markout | Adv. Sel. Gap | Net ROI (`no rebate`) | 95% Clustered CI | DSR | 3-Block ROIs (`Stable?`) | With Rebate (`+ROI`) |
+|---|---:|---:|---|---:|---:|---:|---|---:|---|---:|
+| `R4-TOB` (Best Bid) | 14 | 10 (`71.4%`) | `30.0%` vs `100.0%` | `-3.97 / -2.87 / -3.06 pp` | `-32.47 pp` | +23.26% (`+$87.16`) | `[-83.21%, +254.86%]` | `0.025–0.027` | `[+2.11, -0.43, -0.61]` (`No`) | +23.79% (`+$2.07`) |
+| `R4-INSIDE` (`+1 tick`) | 14 | 11 (`78.6%`) | `36.4%` vs `100.0%` | `-3.34 / -2.16 / -2.51 pp` | `-31.31 pp` | +24.38% (`+$103.29`) | `[-70.36%, +222.74%]` | `0.021–0.022` | `[+2.13, -0.21, -0.61]` (`No`) | +24.89% (`+$2.17`) |
+| `R4-PASSIVE-1T` (`-1 tick`) | 14 | 10 (`71.4%`) | `30.0%` vs `100.0%` | `-3.42 / -2.32 / -2.51 pp` | `-32.25 pp` | +42.20% (`+$161.83`) | `[-83.51%, +320.69%]` | `0.020–0.021` | `[+2.61, -0.43, -0.61]` (`No`) | +42.78% (`+$2.17`) |
+| `R4-SPOT-CANCEL` (`10 bps` jump filter) | 14 (`8` canc) | 9 (`64.3%`) | `33.3%` vs `80.0%` | `-4.17 / -2.94 / -3.22 pp` | `-26.60 pp` | +28.74% (`+$103.13`) | `[-82.65%, +282.89%]` | `0.019–0.020` | `[+3.90, -0.53, -0.61]` (`No`) | +29.27% (`+$1.92`) |
+
+### 8.2 R4 Microstructure Interpretation & Limitations (Svenska & English)
+
+- **Svenska**: Passiv market-making visar en tydlig och konsekvent **adverse selection** på samtliga fyra strategier: varje gång vår limitorder fylls tappar positionen omedelbart värde (`-3,3` till `-4,2 pp` inom `1s`), vinstfrekvensen på fyllda ordrar är bara `30%`–`36,4%` jämfört med `80%`–`100%` på missade ordrar (`adverse_selection_gap = -26,6` till `-32,5 pp`), och två av tre kronologiska block är kraftigt negativa (`-21%` till `-61%`). Punktestimatet dras ensamt upp av några få tidiga fyllningar (`N_eff <= 11`, `95% CI` från `-83%` till `+321%`, `DSR <= 0,027`). Dessutom saknas `polymarket_book_deltas` i den rensade lokala cachen, vilket underskattar orderköer vid stillastående priser.
+- **English**: Passive maker quoting displays clear **adverse selection** across every tested variant: post-fill `1s` markouts are uniformly negative (`-3.34` to `-4.17 pp`), filled quotes win only `30.0%`–`36.4%` vs. `80.0%`–`100.0%` on missed quotes (`-26.60` to `-32.47 pp` adverse selection gap), and `2` of `3` discovery blocks lose `-21%` to `-61%`. Even with spot-jump cancel filtering (`R4-SPOT-CANCEL`, cancelling `8/14` quotes), `1s` markout remains `-4.17 pp` (`-26.60 pp` resolution gap) because Polymarket quotes reprice fast enough relative to our `~65 ms` baseline latency. Re-evaluating maker queue competition once `polymarket_book_deltas` are captured continuously on the VPS is required before any Phase 3 maker consideration.
