@@ -5,7 +5,7 @@
 - **Host / Region**: `eu-north-se-local` (Windows 11, `w32tm`)
 - **Pre-Registration Reference**: [docs/preregistration.md](preregistration.md) (`Operational Provenance 2 (POST-HOC)`)
 - **Machine-Readable SHA-256 Manifest**: [local_win_archive_20261215_20261221.json](manifests/local_win_archive_20261215_20261221.json) (`251.2 KB` — checksums, exact byte sizes, row counts, UTC bounds for all `203` Parquet files, plus all `13` runs and `155` market metadata rows)
-- **Status**: **Inventoried, SHA-256 verified, and registered prior to optional local disk deletion.** *No strategy ROI or predictive model evaluation was executed on the post-`T_freeze` (`2026-12-16T21:00:00Z`) slice.*
+- **Status**: **Option 2 executed (`2026-12-21T20:36Z`):** Deleted `data/raw/source=polymarket/table=polymarket_book_deltas` (`198` files, **`-5,125.55 MB`** freed). Retained remaining `10` lightweight tables (`155` files, `366.59 MB`) + `data/metadata.sqlite` (`6.27 MB`); local recorder paused cleanly so deltas do not regrow until resumed or migrated to VPS. *No strategy ROI or predictive model evaluation was executed on the post-`T_freeze` (`2026-12-16T21:00:00Z`) slice.*
 
 ---
 
