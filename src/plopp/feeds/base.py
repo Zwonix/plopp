@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import math
 import random
 import time
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from plopp.storage.metadata_db import MetadataDB
@@ -78,9 +81,13 @@ class ExponentialBackoff:
     """Jittered exponential backoff helper."""
 
     def __init__(self, min_delay: float = 1.0, max_delay: float = 60.0) -> None:
-        self._min = min_delay
-        self._max = max_delay
+        self._min = max(0.0, float(min_delay))
+        self._max = max(self._min, float(max_delay))
         self._attempt = 0
+
+    @property
+    def attempt(self) -> int:
+        return self._attempt
 
     def reset(self) -> None:
         self._attempt = 0
@@ -90,6 +97,58 @@ class ExponentialBackoff:
         self._attempt = min(self._attempt + 1, 16)
         # Full jitter in [0.5 * raw, 1.0 * raw]
         return raw * (0.5 + 0.5 * random.random())
+
+
+def parse_retry_after(
+    header_val: str | None,
+    *,
+    default_seconds: float = 1.0,
+    max_seconds: float = 60.0,
+) -> float:
+    """Parse an HTTP Retry-After header (numeric seconds or IMF-fixdate) with safe bounds."""
+    if not header_val:
+        return min(max_seconds, max(0.0, default_seconds))
+    raw = header_val.strip()
+    if not raw:
+        return min(max_seconds, max(0.0, default_seconds))
+    try:
+        secs = float(raw)
+        if math.isfinite(secs):
+            return min(max_seconds, max(0.0, secs))
+    except ValueError:
+        pass
+    try:
+        parsed_dt = parsedate_to_datetime(raw)
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=dt.UTC)
+        delta = (parsed_dt - dt.datetime.now(dt.UTC)).total_seconds()
+        if math.isfinite(delta):
+            return min(max_seconds, max(0.0, delta))
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return min(max_seconds, max(0.0, default_seconds))
+
+
+def is_transient_http_status(status: int) -> bool:
+    """Return True for HTTP statuses eligible for retry/backoff (429/418/408/425/5xx)."""
+    return status in (408, 418, 425, 429) or 500 <= status <= 599
+
+
+def parse_finite_float(val: Any, *, field_name: str = "value") -> float:
+    """Parse float and reject NaN/Inf values."""
+    out = float(val)
+    if not math.isfinite(out):
+        raise ValueError(f"Non-finite float for {field_name}: {val!r}")
+    return out
+
+
+def parse_optional_finite_float(val: Any, *, field_name: str = "value") -> float | None:
+    """Parse optional float, returning None for None/blank strings and rejecting NaN/Inf."""
+    if val is None:
+        return None
+    if isinstance(val, str) and not val.strip():
+        return None
+    return parse_finite_float(val, field_name=field_name)
 
 
 async def record_gap_event(

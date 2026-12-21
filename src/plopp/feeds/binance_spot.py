@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -11,7 +12,14 @@ import aiohttp
 import structlog
 
 from plopp.config import BinanceConfig
-from plopp.feeds.base import ExponentialBackoff, FeedStats, record_gap_event
+from plopp.feeds.base import (
+    ExponentialBackoff,
+    FeedStats,
+    is_transient_http_status,
+    parse_finite_float,
+    parse_retry_after,
+    record_gap_event,
+)
 from plopp.orderbook import BinanceOrderBook
 from plopp.storage.metadata_db import MetadataDB
 from plopp.storage.parquet_writer import ParquetBatchWriter
@@ -23,30 +31,72 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 
+def _parse_depth_levels(raw: Any, field_name: str) -> list[tuple[float, float]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise TypeError(f"Expected list for {field_name}, got {type(raw).__name__}")
+    out: list[tuple[float, float]] = []
+    for lvl in raw:
+        if not isinstance(lvl, (list, tuple)) or len(lvl) < 2:
+            raise ValueError(f"Malformed {field_name} level: {lvl!r}")
+        p = parse_finite_float(lvl[0], field_name=f"{field_name}.price")
+        s = parse_finite_float(lvl[1], field_name=f"{field_name}.size")
+        if p < 0.0 or s < 0.0:
+            raise ValueError(f"Negative {field_name} level: price={p!r}, size={s!r}")
+        out.append((p, s))
+    return out
+
+
 def parse_binance_depth_update(data: dict[str, Any]) -> dict[str, Any]:
     """Normalize Binance depthUpdate payload fields."""
+    if not isinstance(data, dict):
+        raise TypeError(f"Expected dict for depthUpdate, got {type(data).__name__}")
+    first_u = int(data["U"])
+    final_u = int(data["u"])
+    if final_u < first_u:
+        raise ValueError(f"Invalid Binance depthUpdate range: U={first_u}, u={final_u}")
+    bid_pairs = _parse_depth_levels(data.get("b"), "b")
+    ask_pairs = _parse_depth_levels(data.get("a"), "a")
     return {
         "symbol": str(data["s"]),
         "exchange_ts_ms": int(data["E"]),
-        "first_update_id": int(data["U"]),
-        "final_update_id": int(data["u"]),
-        "bids": [{"price": float(p), "size": float(s)} for p, s in data.get("b", [])],
-        "asks": [{"price": float(p), "size": float(s)} for p, s in data.get("a", [])],
+        "first_update_id": first_u,
+        "final_update_id": final_u,
+        "bids": [{"price": p, "size": s} for p, s in bid_pairs],
+        "asks": [{"price": p, "size": s} for p, s in ask_pairs],
+        "_bid_pairs": bid_pairs,
+        "_ask_pairs": ask_pairs,
         "raw": data,
     }
 
 
 def parse_binance_agg_trade(data: dict[str, Any]) -> dict[str, Any]:
-    """Normalize Binance aggTrade payload fields."""
+    """Normalize Binance aggTrade (or trade) payload fields."""
+    if not isinstance(data, dict):
+        raise TypeError(f"Expected dict for aggTrade, got {type(data).__name__}")
+    price = parse_finite_float(data["p"], field_name="price")
+    quantity = parse_finite_float(data["q"], field_name="quantity")
+    if price <= 0.0 or quantity < 0.0 or not math.isfinite(price):
+        raise ValueError(f"Invalid trade price/quantity: price={price!r}, quantity={quantity!r}")
+    if data.get("e") == "trade" and "a" not in data:
+        trade_id = int(data["t"])
+        agg_id = trade_id
+        first_id = trade_id
+        last_id = trade_id
+    else:
+        agg_id = int(data["a"])
+        first_id = int(data["f"])
+        last_id = int(data["l"])
     return {
         "symbol": str(data["s"]),
         "exchange_ts_ms": int(data["E"]),
         "trade_ts_ms": int(data["T"]),
-        "agg_trade_id": int(data["a"]),
-        "first_trade_id": int(data["f"]),
-        "last_trade_id": int(data["l"]),
-        "price": float(data["p"]),
-        "quantity": float(data["q"]),
+        "agg_trade_id": agg_id,
+        "first_trade_id": first_id,
+        "last_trade_id": last_id,
+        "price": price,
+        "quantity": quantity,
         "is_buyer_maker": bool(data["m"]),
     }
 
@@ -62,12 +112,14 @@ class BinanceSpotFeed:
         db: MetadataDB,
         writer: ParquetBatchWriter,
         live_state: LiveStateHub | None = None,
+        healthy_reset_seconds: float = 60.0,
     ) -> None:
         self._cfg = config
         self._session = session
         self._db = db
         self._writer = writer
         self._live_state = live_state
+        self._healthy_reset_seconds = max(0.0, float(healthy_reset_seconds))
         self.stats = FeedStats(feed="binance_spot")
 
         self._book = BinanceOrderBook(config.symbol)
@@ -77,6 +129,11 @@ class BinanceSpotFeed:
         self._seq_trade = 0
         self._seq_snap = 0
         self._resync_in_progress = False
+        self._resync_task: asyncio.Task[None] | None = None
+        self._conn_generation = 0
+        self._resync_backoff = ExponentialBackoff(min_delay=2.0, max_delay=60.0)
+        self._next_resync_allowed_mono = 0.0
+        self._last_resync_fail_gap_mono = -1e9
         self.malformed_frames = 0
 
     @property
@@ -90,14 +147,57 @@ class BinanceSpotFeed:
         sym = self._cfg.symbol.lower()
         return f"{self._cfg.ws_base_url.rstrip('/')}/stream?streams={sym}@depth@100ms/{sym}@aggTrade"
 
-    async def _fetch_and_sync_snapshot(self, reason: str) -> None:
+    async def _sleep_interruptible(self, seconds: float) -> bool:
+        if seconds <= 0.0:
+            return self._stop_event.is_set()
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=seconds)
+            return True
+        except TimeoutError:
+            return self._stop_event.is_set()
+
+    def _schedule_resync(self, *, reason: str, delay_s: float = 0.0) -> None:
+        if self._stop_event.is_set():
+            return
+        if self._resync_task is not None and not self._resync_task.done():
+            return
+        gen = self._conn_generation
+
+        async def _runner() -> None:
+            if delay_s > 0.0 and await self._sleep_interruptible(delay_s):
+                return
+            if self._conn_generation != gen or self._stop_event.is_set():
+                return
+            await self._fetch_and_sync_snapshot(reason=reason, expected_generation=gen)
+
+        self._resync_task = asyncio.create_task(_runner(), name=f"binance-resync-{reason}")
+
+    async def _cancel_resync_task(self) -> None:
+        task = self._resync_task
+        self._resync_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._resync_in_progress = False
+
+    async def _fetch_and_sync_snapshot(
+        self,
+        reason: str,
+        expected_generation: int | None = None,
+    ) -> None:
         if self._resync_in_progress:
+            return
+        gen = self._conn_generation if expected_generation is None else expected_generation
+        if gen != self._conn_generation or self._stop_event.is_set():
             return
         self._resync_in_progress = True
         try:
             url = f"{self._cfg.rest_base_url.rstrip('/')}/api/v3/depth"
             for attempt in range(1, 6):
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() or self._conn_generation != gen:
                     return
                 try:
                     async with self._session.get(
@@ -106,23 +206,62 @@ class BinanceSpotFeed:
                         timeout=aiohttp.ClientTimeout(total=self._cfg.rest_timeout_seconds),
                     ) as resp:
                         if resp.status != 200:
-                            log.warning("binance_rest_depth_non_200", status=resp.status, attempt=attempt)
-                            await asyncio.sleep(0.5 * attempt)
+                            delay = (
+                                parse_retry_after(
+                                    resp.headers.get("Retry-After"),
+                                    default_seconds=0.5 * attempt,
+                                    max_seconds=30.0,
+                                )
+                                if is_transient_http_status(resp.status)
+                                else 0.5 * attempt
+                            )
+                            log.warning(
+                                "binance_rest_depth_non_200",
+                                status=resp.status,
+                                attempt=attempt,
+                                delay_s=round(delay, 2),
+                            )
+                            if resp.status in (429, 418) and delay > 10.0:
+                                self._next_resync_allowed_mono = time.monotonic() + delay
+                                return
+                            if await self._sleep_interruptible(delay):
+                                return
                             continue
                         payload = await resp.json()
-                except (aiohttp.ClientError, OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+                except (aiohttp.ClientError, OSError, TimeoutError, json.JSONDecodeError, ValueError, TypeError) as exc:
                     log.warning("binance_rest_depth_error", error=str(exc), attempt=attempt)
-                    await asyncio.sleep(0.5 * attempt)
+                    if await self._sleep_interruptible(0.5 * attempt):
+                        return
+                    continue
+
+                if self._conn_generation != gen or self._stop_event.is_set():
+                    return
+                if not isinstance(payload, dict) or "lastUpdateId" not in payload:
+                    log.warning("binance_rest_depth_malformed_payload", attempt=attempt)
+                    if await self._sleep_interruptible(0.5 * attempt):
+                        return
+                    continue
+
+                try:
+                    last_uid = int(payload["lastUpdateId"])
+                    bids = _parse_depth_levels(payload.get("bids"), "bids")
+                    asks = _parse_depth_levels(payload.get("asks"), "asks")
+                except (KeyError, TypeError, ValueError) as exc:
+                    log.warning("binance_rest_depth_parse_error", error=str(exc), attempt=attempt)
+                    if await self._sleep_interruptible(0.5 * attempt):
+                        return
                     continue
 
                 recv_ts_ns, mono_ns = now_ns()
-                last_uid = int(payload["lastUpdateId"])
-                bids = [(float(p), float(s)) for p, s in payload.get("bids", [])]
-                asks = [(float(p), float(s)) for p, s in payload.get("asks", [])]
                 status = self._book.apply_rest_snapshot(
-                    last_update_id=last_uid, bids=bids, asks=asks
+                    last_update_id=last_uid,
+                    bids=bids,
+                    asks=asks,
+                    only_if_newer=True,
                 )
                 if status == "synced":
+                    self._resync_backoff.reset()
+                    self._next_resync_allowed_mono = 0.0
                     top_bids, top_asks = self._book.book.top_n(self._cfg.top_n_levels)
                     self._seq_snap += 1
                     self._writer.enqueue_nowait(
@@ -155,18 +294,24 @@ class BinanceSpotFeed:
                 log.warning("binance_snapshot_retry", status=status, attempt=attempt)
                 if status == "buffer_gap":
                     self._book.reset()
-                await asyncio.sleep(0.25 * attempt)
+                if await self._sleep_interruptible(0.25 * attempt):
+                    return
 
-            # Failed to sync after retries
-            self.stats.gap_count += 1
-            await record_gap_event(
-                self._writer,
-                self._db,
-                feed="binance_spot",
-                stream="depth",
-                reason="resync_failed",
-                details=f"failed to sync REST snapshot after 5 attempts ({reason})",
-            )
+            # Failed to sync after retries -> back off before allowing next resync attempt
+            cooldown_s = self._resync_backoff.next_delay()
+            self._next_resync_allowed_mono = time.monotonic() + cooldown_s
+            now_m = time.monotonic()
+            if (now_m - self._last_resync_fail_gap_mono) >= 10.0:
+                self._last_resync_fail_gap_mono = now_m
+                self.stats.gap_count += 1
+                await record_gap_event(
+                    self._writer,
+                    self._db,
+                    feed="binance_spot",
+                    stream="depth",
+                    reason="resync_failed",
+                    details=f"failed to sync REST snapshot after 5 attempts ({reason}); backoff={cooldown_s:.1f}s",
+                )
         finally:
             self._resync_in_progress = False
 
@@ -196,10 +341,15 @@ class BinanceSpotFeed:
             },
         )
 
-    async def _handle_message(self, raw_text: str, recv_ts_ns: int, mono_ns: int) -> None:
+    async def _handle_message(self, raw_text: str, recv_ts_ns: int, mono_ns: int) -> bool:
         wrapper = json.loads(raw_text)
-        stream = wrapper.get("stream", "")
-        data = wrapper.get("data") or wrapper
+        if not isinstance(wrapper, dict):
+            raise TypeError(f"Expected JSON object frame, got {type(wrapper).__name__}")
+        stream = str(wrapper.get("stream") or "")
+        raw_data = wrapper.get("data")
+        data = wrapper if raw_data is None else raw_data
+        if not isinstance(data, dict):
+            raise TypeError(f"Expected dict payload in stream={stream!r}, got {type(data).__name__}")
 
         if "@depth" in stream or data.get("e") == "depthUpdate":
             parsed = parse_binance_depth_update(data)
@@ -221,7 +371,11 @@ class BinanceSpotFeed:
                 },
             )
 
-            gap = self._book.apply_depth_update(data)
+            gap = self._book.apply_depth_update(
+                data,
+                parsed_bids=parsed["_bid_pairs"],
+                parsed_asks=parsed["_ask_pairs"],
+            )
             if gap is not None:
                 self.stats.gap_count += 1
                 await record_gap_event(
@@ -247,9 +401,19 @@ class BinanceSpotFeed:
                         summary=f"{parsed['symbol']} expected={gap.expected} actual={gap.actual}",
                         severity="WARN",
                     )
-                asyncio.create_task(self._fetch_and_sync_snapshot(reason="sequence_gap"))
+                self._schedule_resync(reason="sequence_gap")
+            elif (
+                not self._book.synced
+                and not self._resync_in_progress
+                and (self._resync_task is None or self._resync_task.done())
+                and time.monotonic() >= self._next_resync_allowed_mono
+            ):
+                if self._book.buffer_overflows > 0:
+                    self._book.reset()
+                self._schedule_resync(reason="unsynced_recovery")
+            return True
 
-        elif "@aggTrade" in stream or data.get("e") == "aggTrade":
+        elif "@aggTrade" in stream or data.get("e") == "aggTrade" or "@trade" in stream or data.get("e") == "trade":
             parsed = parse_binance_agg_trade(data)
             self.stats.last_exchange_ts_ms = parsed["exchange_ts_ms"]
             agg_id = parsed["agg_trade_id"]
@@ -265,7 +429,11 @@ class BinanceSpotFeed:
                     actual_seq=agg_id,
                     details=f"symbol={parsed['symbol']}",
                 )
-            self._last_agg_trade_id = agg_id
+            self._last_agg_trade_id = (
+                agg_id
+                if self._last_agg_trade_id is None
+                else max(self._last_agg_trade_id, agg_id)
+            )
 
             self._seq_trade += 1
             self._writer.enqueue_nowait(
@@ -295,16 +463,14 @@ class BinanceSpotFeed:
                     price=parsed["price"],
                     size=parsed["quantity"],
                 )
+            return True
+
+        return False
 
     async def _periodic_snapshot_loop(self) -> None:
         while not self._stop_event.is_set():
-            try:
-                await asyncio.wait_for(
-                    self._stop_event.wait(), timeout=self._cfg.snapshot_emit_interval_seconds
-                )
+            if await self._sleep_interruptible(self._cfg.snapshot_emit_interval_seconds):
                 break
-            except TimeoutError:
-                pass
             self._emit_periodic_snapshot()
 
     async def run(self) -> None:
@@ -313,10 +479,12 @@ class BinanceSpotFeed:
 
         try:
             while not self._stop_event.is_set():
-                sync_task: asyncio.Task[None] | None = None
                 try:
+                    self._conn_generation += 1
                     self._book.reset()
                     self._last_agg_trade_id = None
+                    self._resync_backoff.reset()
+                    self._next_resync_allowed_mono = 0.0
                     async with self._session.ws_connect(
                         self._ws_url(),
                         heartbeat=20.0,
@@ -343,11 +511,7 @@ class BinanceSpotFeed:
                                 )
                         log.info("binance_spot_connected", symbol=self._cfg.symbol)
                         # Wait ~150ms so initial WS depth events enter buffer before REST snapshot
-                        async def _delayed_sync() -> None:
-                            await asyncio.sleep(0.15)
-                            await self._fetch_and_sync_snapshot(reason="initial")
-
-                        sync_task = asyncio.create_task(_delayed_sync(), name="binance-initial-sync")
+                        self._schedule_resync(reason="initial", delay_s=0.15)
                         connected_at = time.monotonic()
 
                         while not self._stop_event.is_set():
@@ -376,15 +540,17 @@ class BinanceSpotFeed:
                             if msg.type == aiohttp.WSMsgType.TEXT:
                                 recv_ts_ns, mono_ns = now_ns()
                                 try:
-                                    await self._handle_message(msg.data, recv_ts_ns, mono_ns)
-                                except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                                    is_data = await self._handle_message(msg.data, recv_ts_ns, mono_ns)
+                                except (json.JSONDecodeError, KeyError, TypeError, ValueError, AttributeError) as exc:
                                     self.malformed_frames += 1
                                     log.warning("binance_malformed_ws_frame", error=str(exc))
+                                    continue
+                                if not is_data:
                                     continue
                                 self.stats.last_msg_ts_ns = recv_ts_ns
                                 self.stats.last_data_msg_ts_ns = recv_ts_ns
                                 self.stats.total_messages += 1
-                                if (time.monotonic() - connected_at) > 60.0:
+                                if (time.monotonic() - connected_at) >= self._healthy_reset_seconds:
                                     backoff.reset()
                             elif msg.type in (
                                 aiohttp.WSMsgType.CLOSE,
@@ -430,21 +596,15 @@ class BinanceSpotFeed:
                     )
                     log.warning("binance_spot_ws_error", error=str(exc), gap_duration_ms=gap_ms)
                 finally:
-                    if sync_task is not None and not sync_task.done():
-                        sync_task.cancel()
-                        try:
-                            await sync_task
-                        except asyncio.CancelledError:
-                            pass
+                    self._conn_generation += 1
+                    await self._cancel_resync_task()
                     self.stats.mark_disconnected()
 
                 if not self._stop_event.is_set():
                     delay = backoff.next_delay()
-                    try:
-                        await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
-                    except TimeoutError:
-                        pass
+                    await self._sleep_interruptible(delay)
         finally:
+            await self._cancel_resync_task()
             snap_task.cancel()
             try:
                 await snap_task
