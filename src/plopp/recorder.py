@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import os
 import signal
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +25,12 @@ from plopp.feeds.polymarket_clob import PolymarketClobFeed
 from plopp.feeds.polymarket_discovery import PolymarketDiscovery
 from plopp.storage.metadata_db import MetadataDB
 from plopp.storage.parquet_writer import ParquetBatchWriter
-from plopp.telemetry.alerts import AlertManager, check_disk_usage
+from plopp.telemetry.alerts import (
+    AlertManager,
+    DailySummaryScheduler,
+    check_disk_usage,
+    dispatch_daily_summary_if_due,
+)
 from plopp.telemetry.clock import now_ns, probe_clock_drift, probe_endpoint_latencies
 
 log = structlog.get_logger(__name__)
@@ -133,6 +140,29 @@ class RecorderOrchestrator:
 
                 signal.signal(sig, _win_handler)
 
+    async def _maybe_send_daily_summary(
+        self,
+        *,
+        db: MetadataDB,
+        alerts: AlertManager,
+        feeds: list[Any],
+        scheduler: DailySummaryScheduler,
+        now_utc: dt.datetime | None = None,
+    ) -> bool:
+        """Check 08:00 Europe/Stockholm daily digest schedule without ever crashing."""
+        try:
+            return await dispatch_daily_summary_if_due(
+                config=self._cfg,
+                db=db,
+                alerts=alerts,
+                feeds=feeds,
+                scheduler=scheduler,
+                now_utc=now_utc,
+            )
+        except Exception as exc:
+            log.exception("daily_summary_dispatch_error", error=str(exc))
+            return False
+
     async def _telemetry_loop(
         self,
         *,
@@ -141,10 +171,13 @@ class RecorderOrchestrator:
         writer: ParquetBatchWriter,
         alerts: AlertManager,
         feeds: list[Any],
+        daily_scheduler: DailySummaryScheduler | None = None,
+        now_utc_fn: Callable[[], dt.datetime] | None = None,
     ) -> None:
         last_drift = 0.0
         last_latency = 0.0
         last_disk = 0.0
+        summary_scheduler = daily_scheduler or DailySummaryScheduler()
         loop = asyncio.get_running_loop()
 
         while not self._stop_event.is_set():
@@ -272,6 +305,15 @@ class RecorderOrchestrator:
                         f"Disconnected for {outage_s:.1f}s (gaps={st.gap_count})",
                         severity="WARN",
                     )
+
+            # 5. Scheduled daily 08:00 Europe/Stockholm (CET/CEST) summary digest
+            await self._maybe_send_daily_summary(
+                db=db,
+                alerts=alerts,
+                feeds=feeds,
+                scheduler=summary_scheduler,
+                now_utc=now_utc_fn() if now_utc_fn is not None else None,
+            )
 
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=5.0)

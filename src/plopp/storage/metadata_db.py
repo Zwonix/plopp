@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -361,3 +362,85 @@ class MetadataDB:
             ),
         )
         await self.conn.commit()
+
+    async def get_daily_summary_snapshot(self, *, now_ns: int | None = None) -> dict[str, Any]:
+        """Return a strictly read-only snapshot of markets, gaps, drifts, and heartbeats."""
+        cutoff_now_ns = now_ns if now_ns is not None else time.time_ns()
+        cutoff_24h_ns = cutoff_now_ns - 86_400 * 1_000_000_000
+
+        async with self.conn.execute(
+            """
+            SELECT slug, event_start_time, end_date, price_to_beat, closed,
+                   resolution_status, winning_outcome, discovered_ts_ns
+            FROM markets
+            WHERE discovered_ts_ns <= ?
+            ORDER BY discovered_ts_ns ASC
+            """,
+            (cutoff_now_ns,),
+        ) as cur:
+            markets = [dict(r) for r in await cur.fetchall()]
+
+        markets_today = sum(1 for m in markets if int(m["discovered_ts_ns"]) >= cutoff_24h_ns)
+
+        async with self.conn.execute(
+            """
+            SELECT recv_ts_ns, feed, stream, reason, gap_duration_ms, details
+            FROM gap_events
+            WHERE recv_ts_ns <= ?
+            ORDER BY recv_ts_ns ASC
+            """,
+            (cutoff_now_ns,),
+        ) as cur:
+            gaps = [dict(r) for r in await cur.fetchall()]
+
+        async with self.conn.execute(
+            """
+            SELECT ts_ns, offset_ms
+            FROM clock_drift
+            WHERE ts_ns <= ? AND offset_ms IS NOT NULL AND ABS(offset_ms) > 100.0
+            ORDER BY ts_ns ASC
+            """,
+            (cutoff_now_ns,),
+        ) as cur:
+            bad_clock_drifts = [dict(r) for r in await cur.fetchall()]
+
+        async with self.conn.execute(
+            """
+            SELECT feed, connected, uptime_seconds, total_messages, gap_count,
+                   last_msg_ts_ns, updated_ts_ns
+            FROM feed_heartbeats
+            ORDER BY feed ASC
+            """
+        ) as cur:
+            feed_heartbeats = [dict(r) for r in await cur.fetchall()]
+
+        async with self.conn.execute(
+            """
+            SELECT started_ts_ns, stopped_ts_ns
+            FROM recorder_runs
+            ORDER BY started_ts_ns DESC
+            LIMIT 1
+            """
+        ) as cur:
+            run_row = await cur.fetchone()
+
+        run_elapsed_seconds: float | None = None
+        if run_row is not None:
+            end_ns = (
+                int(run_row["stopped_ts_ns"])
+                if run_row["stopped_ts_ns"] is not None
+                else cutoff_now_ns
+            )
+            run_elapsed_seconds = max(1.0, (end_ns - int(run_row["started_ts_ns"])) / 1e9)
+
+        return {
+            "now_ns": cutoff_now_ns,
+            "cutoff_24h_ns": cutoff_24h_ns,
+            "markets_recorded_today": markets_today,
+            "markets_recorded_total": len(markets),
+            "markets": markets,
+            "gaps": gaps,
+            "bad_clock_drifts": bad_clock_drifts,
+            "feed_heartbeats": feed_heartbeats,
+            "run_elapsed_seconds": run_elapsed_seconds,
+        }
