@@ -294,3 +294,157 @@ async def test_hourly_compaction_dashboard_order_day_rollover_lock_and_prebackup
         target_date=day_str,
     )
     assert archive.exists()
+
+
+def test_compaction_streaming_mixed_hour_part_order_active_tmp_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify streaming compaction handles mixed hour/part order, active writer tmps, and rollback."""
+    import polars as pl
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from plopp.storage.schemas import SCHEMAS
+
+    raw_dir = tmp_path / "raw"
+    closed_dt = (dt.datetime.now(dt.UTC) - dt.timedelta(days=2)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    day_str = closed_dt.strftime("%Y-%m-%d")
+    day_compact = closed_dt.strftime("%Y%m%d")
+    base_ns = int(closed_dt.timestamp()) * 1_000_000_000
+    part_dir = raw_dir / "source=binance" / "table=binance_trades" / f"date={day_str}"
+    part_dir.mkdir(parents=True, exist_ok=True)
+
+    schema = SCHEMAS["binance_trades"]
+
+    def _write_part(name: str, ts_offsets_s: list[int]) -> Path:
+        rows = [
+            {
+                "recv_ts_ns": base_ns + off * 1_000_000_000,
+                "monotonic_ns": off + 1,
+                "exchange_ts_ms": (base_ns // 1_000_000) + off * 1000,
+                "trade_ts_ms": (base_ns // 1_000_000) + off * 1000,
+                "local_seq": off + 1,
+                "symbol": "BTCUSDT",
+                "agg_trade_id": off + 1,
+                "first_trade_id": off + 1,
+                "last_trade_id": off + 1,
+                "price": 90000.0 + off,
+                "quantity": 0.25,
+                "is_buyer_maker": bool(off % 2),
+            }
+            for off in ts_offsets_s
+        ]
+        fp = part_dir / name
+        pq.write_table(pa.Table.from_pylist(rows, schema=schema), fp, compression="zstd")
+        old_m = time.time() - 600.0
+        os.utime(fp, (old_m, old_m))
+        return fp
+
+    # Intentionally name an hour-10 file (alphabetically < part-03!) and slightly out-of-order rows
+    _write_part(f"hour-{day_str}T10-0000.parquet", [10 * 3600 + 20, 10 * 3600 + 10])
+    _write_part(f"part-{day_compact}T030000Z-run1-000001.parquet", [3 * 3600 + 5, 3 * 3600 + 1])
+
+    # Leftover compactor orphan must be cleaned while active writer tmp blocks compaction
+    orphan_compact = part_dir / f".compact-{day_str}-0000.parquet.tmp"
+    orphan_compact.write_bytes(b"stale-compact")
+    active_writer_tmp = part_dir / f".part-{day_compact}T235959Z-live-000099.parquet.tmp"
+    active_writer_tmp.write_bytes(b"in-flight")
+
+    skipped_res = compact_closed_partitions(raw_dir, target_date=day_str, min_age_seconds=120.0)
+    assert len(skipped_res) == 1
+    assert skipped_res[0].status == "skipped"
+    assert skipped_res[0].reason == "too_recent"
+    assert not orphan_compact.exists()
+
+    # Finish active writer tmp -> streaming compaction with tiny byte budget succeeds in sorted order
+    active_writer_tmp.unlink()
+    res = compact_closed_partitions(
+        raw_dir,
+        target_date=day_str,
+        min_age_seconds=120.0,
+        max_buffer_bytes=2048,
+        chunk_rows=2,
+        row_group_size=2,
+    )
+    assert len(res) == 1
+    assert res[0].status == "compacted"
+    assert res[0].rows == 4
+
+    df = pl.read_parquet(str(part_dir / f"compact-{day_str}-0000.parquet"))
+    assert df["recv_ts_ns"].to_list() == sorted(df["recv_ts_ns"].to_list())
+
+    # Add another part file and force a swap failure during os.replace -> original compact file preserved
+    old_m = time.time() - 600.0
+    os.utime(part_dir / f"compact-{day_str}-0000.parquet", (old_m, old_m))
+    _write_part(f"part-{day_compact}T220000Z-run2-000002.parquet", [22 * 3600])
+    real_replace = os.replace
+
+    def _fail_final_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if ".parquet.tmp" in str(src) and "compact-" in str(dst):
+            raise OSError("Simulated swap failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("plopp.storage.compaction.os.replace", _fail_final_replace)
+    with pytest.raises(OSError, match="Simulated swap failure"):
+        compact_closed_partitions(raw_dir, target_date=day_str, min_age_seconds=120.0)
+
+    monkeypatch.undo()
+    # Original compacted file must still be intact with 4 rows and no lingering .old.bak/.tmp
+    assert (part_dir / f"compact-{day_str}-0000.parquet").exists()
+    assert list(part_dir.glob("*.tmp")) == []
+    assert list(part_dir.glob("*.old.bak")) == []
+    assert pl.read_parquet(str(part_dir / f"compact-{day_str}-0000.parquet")).height == 4
+
+    # Lock timeout reports owner metadata cleanly
+    lock_path = tmp_path / ".timeout.lock"
+    with (
+        CompactionLock(lock_path),
+        pytest.raises(CompactionAlreadyRunningError, match="pid="),
+    ):
+        CompactionLock(lock_path, timeout_seconds=0.08).acquire()
+
+    # Hourly compaction skips an hour that has an active in-flight .part-*.parquet.tmp
+    sim_today = dt.datetime.now(dt.UTC).replace(hour=5, minute=20, second=0, microsecond=0)
+    today_str = sim_today.strftime("%Y-%m-%d")
+    today_compact = sim_today.strftime("%Y%m%d")
+    hr_dir = raw_dir / "source=binance" / "table=binance_trades" / f"date={today_str}"
+    hr_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(2):
+        p = hr_dir / f"part-{today_compact}T02000{idx}Z-hr-00000{idx}.parquet"
+        pq.write_table(
+            pa.Table.from_pylist(
+                [
+                    {
+                        "recv_ts_ns": int(sim_today.replace(hour=2, second=idx).timestamp())
+                        * 1_000_000_000,
+                        "monotonic_ns": idx + 1,
+                        "exchange_ts_ms": 1,
+                        "trade_ts_ms": 1,
+                        "local_seq": idx + 1,
+                        "symbol": "BTCUSDT",
+                        "agg_trade_id": idx + 1,
+                        "first_trade_id": idx + 1,
+                        "last_trade_id": idx + 1,
+                        "price": 90000.0,
+                        "quantity": 0.1,
+                        "is_buyer_maker": False,
+                    }
+                ],
+                schema=schema,
+            ),
+            p,
+            compression="zstd",
+        )
+        os.utime(p, (sim_today.timestamp() - 600.0, sim_today.timestamp() - 600.0))
+    inflight_hr = hr_dir / f".part-{today_compact}T025959Z-hr-000099.parquet.tmp"
+    inflight_hr.write_bytes(b"writing")
+    os.utime(inflight_hr, (sim_today.timestamp() - 5.0, sim_today.timestamp() - 5.0))
+
+    hr_skip = compact_closed_hours(
+        raw_dir, target_date=today_str, min_age_seconds=300.0, now_utc=sim_today
+    )
+    assert len(hr_skip) == 1
+    assert hr_skip[0].status == "skipped"
+    assert hr_skip[0].reason == "too_recent"

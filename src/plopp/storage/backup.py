@@ -26,18 +26,62 @@ from plopp.storage.compaction import (
 log = structlog.get_logger(__name__)
 
 
+class InsufficientDiskSpaceError(OSError):
+    """Raised before creating a backup when free disk space is below the safety threshold."""
+
+
+def _cleanup_sqlite_paths(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+
+
+def _sqlite_size_with_wal(db_path: Path | None) -> int:
+    if db_path is None or not db_path.exists():
+        return 0
+    total = 0
+    for suffix in ("", "-wal"):
+        p = Path(f"{db_path}{suffix}")
+        if p.is_file():
+            try:
+                total += int(p.stat().st_size)
+            except OSError:
+                pass
+    return total
+
+
 def _snapshot_sqlite(src_path: Path, dst_path: Path) -> bool:
     """Create a WAL-consistent online SQLite snapshot if src_path exists."""
-    if not src_path.exists():
+    if not src_path.exists() or not src_path.is_file():
         return False
-    src_conn = sqlite3.connect(str(src_path))
-    dst_conn = sqlite3.connect(str(dst_path))
+    _cleanup_sqlite_paths(dst_path)
+    src_conn = sqlite3.connect(str(src_path), timeout=15.0)
+    dst_conn: sqlite3.Connection | None = None
     try:
-        src_conn.backup(dst_conn)
+        src_conn.execute("PRAGMA busy_timeout=5000")
+        dst_conn = sqlite3.connect(str(dst_path), timeout=15.0)
+        dst_conn.execute("PRAGMA journal_mode=DELETE")
+        src_conn.backup(dst_conn, pages=256, sleep=0.05)
+        dst_conn.commit()
         return True
+    except Exception:
+        if dst_conn is not None:
+            try:
+                dst_conn.close()
+            except sqlite3.Error:
+                pass
+            dst_conn = None
+        _cleanup_sqlite_paths(dst_path)
+        raise
     finally:
-        dst_conn.close()
-        src_conn.close()
+        if dst_conn is not None:
+            try:
+                dst_conn.close()
+            except sqlite3.Error:
+                pass
+        try:
+            src_conn.close()
+        except sqlite3.Error:
+            pass
 
 
 def seconds_until_next_utc(*, hour: int = 0, minute: int = 5, now_utc: dt.datetime | None = None) -> float:
@@ -53,14 +97,80 @@ def prune_old_backups(backup_dir: Path, keep_last: int = 14) -> list[Path]:
     """Delete oldest plopp-backup-*.tar.gz archives beyond keep_last (if keep_last > 0)."""
     if keep_last <= 0 or not backup_dir.exists():
         return []
-    archives = sorted(backup_dir.glob("plopp-backup-*.tar.gz"))
+    archives = sorted(
+        (p for p in backup_dir.glob("plopp-backup-*.tar.gz") if p.is_file()),
+        key=lambda p: p.name,
+    )
     if len(archives) <= keep_last:
         return []
     removed: list[Path] = []
     for old_path in archives[: len(archives) - keep_last]:
-        old_path.unlink(missing_ok=True)
-        removed.append(old_path)
+        try:
+            old_path.unlink(missing_ok=True)
+            removed.append(old_path)
+        except OSError as exc:
+            log.warning("backup_prune_unlink_failed", path=str(old_path), error=str(exc))
     return removed
+
+
+def _collect_parquet_inputs(
+    raw_dir: Path, *, target_date: str | None, today_utc: str
+) -> tuple[list[tuple[Path, Path, str]], int]:
+    """Collect (date_dir, pq_file, arc_posix) entries and total byte size."""
+    entries: list[tuple[Path, Path, str]] = []
+    total_bytes = 0
+    if not raw_dir.exists():
+        return entries, total_bytes
+
+    for date_dir in sorted(raw_dir.glob("source=*/table=*/date=*")):
+        if not date_dir.is_dir():
+            continue
+        part_date = date_dir.name.split("=", 1)[-1]
+        if target_date is not None:
+            if part_date != target_date:
+                continue
+        elif part_date >= today_utc:
+            continue
+
+        rel = date_dir.relative_to(raw_dir)
+        for pq_file in sorted(date_dir.glob("*.parquet")):
+            if not pq_file.is_file():
+                continue
+            try:
+                total_bytes += int(pq_file.stat().st_size)
+            except OSError:
+                continue
+            arc_posix = (Path("raw") / rel / pq_file.name).as_posix()
+            entries.append((date_dir, pq_file, arc_posix))
+    return entries, total_bytes
+
+
+def _check_disk_space_preflight(
+    backup_dir: Path,
+    *,
+    parquet_bytes: int,
+    sqlite_bytes: int,
+    min_free_bytes: int = 0,
+) -> None:
+    """Abort before creating snapshots/tarballs if backup_dir lacks safe free space."""
+    total_input = parquet_bytes + sqlite_bytes
+    estimated_tar = int(parquet_bytes * 1.05 + sqlite_bytes * 1.1) + 65_536
+    auto_headroom = min(64 * 1024 * 1024, max(256 * 1024, total_input // 10))
+    required_bytes = sqlite_bytes + estimated_tar + max(int(min_free_bytes), auto_headroom)
+    free_bytes = int(shutil.disk_usage(backup_dir).free)
+    if free_bytes < required_bytes:
+        log.error(
+            "backup_aborted_insufficient_disk_space",
+            backup_dir=str(backup_dir),
+            free_bytes=free_bytes,
+            required_bytes=required_bytes,
+            parquet_bytes=parquet_bytes,
+            sqlite_bytes=sqlite_bytes,
+        )
+        raise InsufficientDiskSpaceError(
+            f"Insufficient free disk space in {backup_dir}: "
+            f"free={free_bytes} bytes < required={required_bytes} bytes"
+        )
 
 
 def create_backup(
@@ -72,50 +182,90 @@ def create_backup(
     target_date: str | None = None,
     keep_last: int | None = None,
     compact_before_backup: bool = True,
+    min_free_bytes: int = 0,
 ) -> Path:
     """Create a .tar.gz backup of closed UTC partitions + consistent SQLite backups.
 
     Never modifies or deletes raw Parquet data rows. Uses POSIX forward slashes in tar headers.
     """
+    now_utc = dt.datetime.now(dt.UTC)
+    today_utc = now_utc.strftime("%Y-%m-%d")
+
     if compact_before_backup and raw_dir.exists():
         try:
-            compact_closed_partitions(raw_dir, target_date=target_date)
-        except (CompactionAlreadyRunningError, OSError, ValueError, RuntimeError) as exc:
+            compact_closed_partitions(
+                raw_dir,
+                target_date=target_date,
+                now_utc=now_utc,
+                lock_timeout_seconds=10.0,
+            )
+        except (CompactionAlreadyRunningError, OSError, ValueError, RuntimeError, pa.ArrowException) as exc:
             log.warning("pre_backup_compaction_skipped", error=str(exc))
 
     backup_dir.mkdir(parents=True, exist_ok=True)
-    today_utc = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d")
     stamp = target_date or today_utc
     archive_path = backup_dir / f"plopp-backup-{stamp}.tar.gz"
     tmp_archive = backup_dir / f".plopp-backup-{stamp}.tar.gz.tmp"
     db_snapshot_path = backup_dir / f".metadata-snapshot-{stamp}.sqlite"
     exp_snapshot_path = backup_dir / f".experiments-snapshot-{stamp}.sqlite"
 
+    parquet_entries, parquet_bytes = _collect_parquet_inputs(
+        raw_dir, target_date=target_date, today_utc=today_utc
+    )
+    sqlite_bytes = _sqlite_size_with_wal(metadata_db_path) + _sqlite_size_with_wal(
+        experiments_db_path
+    )
+    _check_disk_space_preflight(
+        backup_dir,
+        parquet_bytes=parquet_bytes,
+        sqlite_bytes=sqlite_bytes,
+        min_free_bytes=min_free_bytes,
+    )
+
     try:
         has_meta = _snapshot_sqlite(metadata_db_path, db_snapshot_path)
-        has_exp = _snapshot_sqlite(experiments_db_path, exp_snapshot_path) if experiments_db_path else False
+        has_exp = (
+            _snapshot_sqlite(experiments_db_path, exp_snapshot_path)
+            if experiments_db_path is not None
+            else False
+        )
 
+        added_arcnames: set[str] = set()
         with tarfile.open(tmp_archive, "w:gz") as tar:
             if has_meta and db_snapshot_path.exists():
-                tar.add(db_snapshot_path, arcname="metadata.sqlite")
+                tar.add(db_snapshot_path, arcname="metadata.sqlite", recursive=False)
             if has_exp and exp_snapshot_path.exists():
-                tar.add(exp_snapshot_path, arcname="research_out/experiments.sqlite")
+                tar.add(
+                    exp_snapshot_path,
+                    arcname="research_out/experiments.sqlite",
+                    recursive=False,
+                )
 
-            if raw_dir.exists():
-                for date_dir in sorted(raw_dir.glob("source=*/table=*/date=*")):
-                    if not date_dir.is_dir():
+            rescanned_dirs: set[Path] = set()
+            for date_dir, pq_file, arc_posix in parquet_entries:
+                if arc_posix in added_arcnames:
+                    continue
+                try:
+                    tar.add(pq_file, arcname=arc_posix, recursive=False)
+                    added_arcnames.add(arc_posix)
+                except FileNotFoundError:
+                    # Handle concurrent compaction replacing part-* with compact-* cleanly
+                    if date_dir in rescanned_dirs or not date_dir.exists():
+                        log.warning("backup_parquet_file_vanished", path=str(pq_file))
                         continue
-                    part_date = date_dir.name.split("=", 1)[-1]
-                    if target_date is not None:
-                        if part_date != target_date:
-                            continue
-                    elif part_date >= today_utc:
-                        continue
-
+                    rescanned_dirs.add(date_dir)
                     rel = date_dir.relative_to(raw_dir)
-                    for pq_file in sorted(date_dir.glob("*.parquet")):
-                        arc_posix = (Path("raw") / rel / pq_file.name).as_posix()
-                        tar.add(pq_file, arcname=arc_posix)
+                    for fresh_pq in sorted(date_dir.glob("*.parquet")):
+                        if not fresh_pq.is_file():
+                            continue
+                        fresh_arc = (Path("raw") / rel / fresh_pq.name).as_posix()
+                        if fresh_arc in added_arcnames:
+                            continue
+                        try:
+                            tar.add(fresh_pq, arcname=fresh_arc, recursive=False)
+                            added_arcnames.add(fresh_arc)
+                        except FileNotFoundError:
+                            log.warning("backup_parquet_file_vanished", path=str(fresh_pq))
 
         os.replace(tmp_archive, archive_path)
         if keep_last is not None:
@@ -123,8 +273,8 @@ def create_backup(
         log.info("backup_created", archive=str(archive_path))
         return archive_path
     finally:
-        db_snapshot_path.unlink(missing_ok=True)
-        exp_snapshot_path.unlink(missing_ok=True)
+        _cleanup_sqlite_paths(db_snapshot_path)
+        _cleanup_sqlite_paths(exp_snapshot_path)
         tmp_archive.unlink(missing_ok=True)
 
 
@@ -162,6 +312,8 @@ async def run_daily_backup_loop(
             break
         except TimeoutError:
             pass
+        if stopper.is_set():
+            break
         try:
             await asyncio.to_thread(
                 create_backup,
@@ -191,15 +343,23 @@ class RestoreCheckResult:
     parquet_files_corrupted: int = 0
     parquet_rows_verified: int = 0
     errors: tuple[str, ...] = ()
+    experiments_present: bool = False
+    experiments_integrity: str = "missing"
+    experiments_integrity_ok: bool | None = None
 
 
 def find_latest_backup(backup_dir: Path) -> Path | None:
     """Return the newest plopp backup archive in backup_dir, or None."""
     if not backup_dir.exists() or not backup_dir.is_dir():
         return None
-    candidates = list(backup_dir.glob("plopp-backup-*.tar.gz")) + list(
-        backup_dir.glob("plopp_backup_*.tar.gz")
-    )
+    candidates = [
+        p
+        for p in (
+            list(backup_dir.glob("plopp-backup-*.tar.gz"))
+            + list(backup_dir.glob("plopp_backup_*.tar.gz"))
+        )
+        if p.is_file()
+    ]
     if not candidates:
         return None
     unique = {p.resolve(): p for p in candidates}.values()
@@ -220,8 +380,12 @@ def _safe_extract_tar(tar: tarfile.TarFile, dest_dir: Path) -> int:
         parts = [p for p in norm_name.split("/") if p not in ("", ".")]
         if ".." in parts:
             raise ValueError(f"Unsafe tar member traversal: {raw_name!r}")
+        if member.issym() or member.islnk():
+            raise ValueError(f"Unsafe tar link member (symlink/hardlink): {raw_name!r}")
         if not (member.isdir() or member.isreg()):
             raise ValueError(f"Unsafe tar member type: {raw_name!r}")
+        if member.size < 0:
+            raise ValueError(f"Invalid negative tar member size: {raw_name!r}")
         if member.isreg() and not parts:
             raise ValueError(f"Invalid tar file member name: {raw_name!r}")
         target = (dest_resolved / Path(*parts)).resolve() if parts else dest_resolved
@@ -245,33 +409,78 @@ def _safe_extract_tar(tar: tarfile.TarFile, dest_dir: Path) -> int:
     return extracted_files
 
 
-def _verify_sqlite_metadata(meta_path: Path) -> tuple[bool, str, int]:
-    """Run PRAGMA integrity_check and return markets table row count if present."""
-    if meta_path.stat().st_size == 0:
+def _verify_sqlite_file(db_path: Path, *, count_table: str | None = None) -> tuple[bool, str, int]:
+    """Run PRAGMA integrity_check on a SQLite file and optionally return row count of count_table."""
+    if db_path.stat().st_size == 0:
         return False, "empty (0-byte) sqlite file", 0
-    conn = sqlite3.connect(str(meta_path))
+    conn = sqlite3.connect(str(db_path))
     try:
         rows = conn.execute("PRAGMA integrity_check").fetchall()
         if rows != [("ok",)]:
             detail = "; ".join(str(r[0]) for r in rows) if rows else "empty integrity_check result"
             return False, detail, 0
 
-        has_markets = (
+        if not count_table:
+            return True, "ok", 0
+
+        has_table = (
             conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='markets'"
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (count_table,),
             ).fetchone()
             is not None
         )
-        if not has_markets:
+        if not has_table:
             return True, "ok", 0
 
-        cnt_row = conn.execute("SELECT COUNT(*) FROM markets").fetchone()
-        markets_count = int(cnt_row[0]) if cnt_row is not None else 0
-        return True, "ok", markets_count
+        cnt_row = conn.execute(f"SELECT COUNT(*) FROM {count_table}").fetchone()
+        cnt_val = int(cnt_row[0]) if cnt_row is not None else 0
+        return True, "ok", cnt_val
     except sqlite3.Error as exc:
         return False, str(exc), 0
     finally:
         conn.close()
+
+
+def _verify_sqlite_metadata(meta_path: Path) -> tuple[bool, str, int]:
+    """Run PRAGMA integrity_check and return markets table row count if present."""
+    return _verify_sqlite_file(meta_path, count_table="markets")
+
+
+def _verify_parquet_file_streaming(pq_path: Path) -> int:
+    """Verify every row group and batch of pq_path in bounded memory; return total verified rows."""
+    with pq.ParquetFile(pq_path, page_checksum_verification=True) as pf:
+        meta = pf.metadata
+        expected_rows = int(meta.num_rows)
+        num_rgs = int(pf.num_row_groups)
+        if expected_rows > 0 and num_rgs == 0:
+            raise ValueError(
+                f"Parquet metadata claims {expected_rows} rows but file has 0 row groups"
+            )
+
+        total_uncomp = sum(
+            max(0, int(meta.row_group(i).total_byte_size)) for i in range(num_rgs)
+        )
+        avg_row_bytes = max(32, total_uncomp // max(1, expected_rows))
+        batch_rows = max(256, min(32_768, (8 * 1024 * 1024) // avg_row_bytes))
+
+        file_rows = 0
+        for rg_idx in range(num_rgs):
+            rg_expected = int(meta.row_group(rg_idx).num_rows)
+            rg_actual = 0
+            for batch in pf.iter_batches(batch_size=batch_rows, row_groups=[rg_idx]):
+                rg_actual += int(batch.num_rows)
+            if rg_actual != rg_expected:
+                raise ValueError(
+                    f"Row group {rg_idx} truncated: expected {rg_expected} rows, got {rg_actual}"
+                )
+            file_rows += rg_actual
+
+        if file_rows != expected_rows:
+            raise ValueError(
+                f"Parquet row count mismatch: footer={expected_rows}, verified={file_rows}"
+            )
+        return file_rows
 
 
 def verify_backup_archive(archive_path: Path, check_parquet: bool = True) -> RestoreCheckResult:
@@ -313,23 +522,44 @@ def verify_backup_archive(archive_path: Path, check_parquet: bool = True) -> Res
             if not sqlite_ok:
                 errors.append(f"SQLite metadata.sqlite check failed: {sqlite_integrity}")
 
+        exp_path = tmp_root / "research_out" / "experiments.sqlite"
+        if not exp_path.is_file():
+            found_exp = sorted(p for p in tmp_root.rglob("experiments.sqlite") if p.is_file())
+            if found_exp:
+                exp_path = found_exp[0]
+
+        experiments_present = exp_path.is_file()
+        experiments_integrity = "missing"
+        experiments_integrity_ok: bool | None = None
+        if experiments_present:
+            exp_ok, experiments_integrity, _ = _verify_sqlite_file(exp_path)
+            experiments_integrity_ok = exp_ok
+            if not exp_ok:
+                errors.append(f"SQLite experiments.sqlite check failed: {experiments_integrity}")
+
         pq_checked = 0
         pq_ok = 0
         pq_corrupted = 0
         pq_rows = 0
 
+        parquet_files = sorted(p for p in tmp_root.rglob("*.parquet") if p.is_file())
         if check_parquet:
-            parquet_files = sorted(p for p in tmp_root.rglob("*.parquet") if p.is_file())
             pq_checked = len(parquet_files)
             for pq_path in parquet_files:
                 try:
-                    table = pq.read_table(pq_path)
-                    pq_rows += int(table.num_rows)
+                    pq_rows += _verify_parquet_file_streaming(pq_path)
                     pq_ok += 1
                 except (pa.ArrowException, OSError, ValueError, RuntimeError) as exc:
                     pq_corrupted += 1
                     rel = pq_path.relative_to(tmp_root).as_posix()
                     errors.append(f"Corrupted Parquet file {rel}: {exc}")
+
+        if extracted_files == 0 or (
+            not metadata_present and not experiments_present and not parquet_files
+        ):
+            errors.append(
+                "Backup archive is empty (no metadata.sqlite, experiments.sqlite, or Parquet files found)"
+            )
 
         return RestoreCheckResult(
             archive_path=archive_path,
@@ -344,4 +574,7 @@ def verify_backup_archive(archive_path: Path, check_parquet: bool = True) -> Res
             parquet_files_corrupted=pq_corrupted,
             parquet_rows_verified=pq_rows,
             errors=tuple(errors),
+            experiments_present=experiments_present,
+            experiments_integrity=experiments_integrity,
+            experiments_integrity_ok=experiments_integrity_ok,
         )

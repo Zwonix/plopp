@@ -375,3 +375,170 @@ def test_docker_compose_yaml_services_and_hardening() -> None:
     assert backup_svc["mem_limit"] == "512m"
     assert "./data:/app/data" in backup_svc["volumes"]
     assert "./backups:/app/backups" in backup_svc["volumes"]
+
+
+@pytest.mark.asyncio
+async def test_backup_disk_preflight_wal_consistency_and_prune_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections import namedtuple
+
+    from plopp.storage.backup import InsufficientDiskSpaceError, prune_old_backups
+
+    raw_dir, meta_db, closed_str = await _seed_metadata_and_parquet(tmp_path, num_markets=2)
+    backup_dir = tmp_path / "backups"
+
+    # Keep an active WAL writer open with uncommitted checkpoint data so WAL backup is exercised
+    live_conn = sqlite3.connect(str(meta_db))
+    live_conn.execute("PRAGMA journal_mode=WAL")
+    live_conn.execute(
+        "UPDATE markets SET final_price = 90999.0 WHERE condition_id = '0xcond0'"
+    )
+    live_conn.commit()
+
+    exp_db = tmp_path / "research_out" / "experiments.sqlite"
+    exp_db.parent.mkdir(parents=True, exist_ok=True)
+    ec = sqlite3.connect(str(exp_db))
+    ec.execute("CREATE TABLE experiments (id INTEGER PRIMARY KEY)")
+    ec.execute("INSERT INTO experiments VALUES (42)")
+    ec.commit()
+    ec.close()
+
+    try:
+        # 1. Pre-flight disk check aborts cleanly without writing snapshots or tarballs when disk nearly full
+        Usage = namedtuple("Usage", ["total", "used", "free"])
+        monkeypatch.setattr(
+            "plopp.storage.backup.shutil.disk_usage",
+            lambda _p: Usage(total=10_000_000_000, used=9_999_999_000, free=1000),
+        )
+        with pytest.raises(InsufficientDiskSpaceError, match="Insufficient free disk space"):
+            create_backup(
+                raw_dir=raw_dir,
+                metadata_db_path=meta_db,
+                experiments_db_path=exp_db,
+                backup_dir=backup_dir,
+                target_date=closed_str,
+                compact_before_backup=False,
+            )
+        assert list(backup_dir.glob("*")) == []
+        monkeypatch.undo()
+
+        # 2. Normal backup succeeds with live WAL + optional experiments.sqlite
+        archive = create_backup(
+            raw_dir=raw_dir,
+            metadata_db_path=meta_db,
+            experiments_db_path=exp_db,
+            backup_dir=backup_dir,
+            target_date=closed_str,
+            compact_before_backup=False,
+        )
+        res = verify_backup_archive(archive)
+        assert res.ok is True
+        assert res.experiments_present is True
+        assert res.experiments_integrity_ok is True
+        assert res.experiments_integrity == "ok"
+    finally:
+        live_conn.close()
+
+    # 3. prune_old_backups skips directories matching archive glob and keeps keep_last files
+    fake_dir = backup_dir / "plopp-backup-2020-01-01.tar.gz"
+    fake_dir.mkdir(exist_ok=True)
+    (backup_dir / "plopp-backup-2026-01-01.tar.gz").write_bytes(b"a")
+    (backup_dir / "plopp-backup-2026-01-02.tar.gz").write_bytes(b"b")
+    removed = prune_old_backups(backup_dir, keep_last=1)
+    assert len(removed) == 2
+    assert fake_dir.is_dir()
+
+
+def test_restore_check_hardlink_empty_archive_corrupt_experiments_and_truncated_row_group(
+    tmp_path: Path,
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from plopp.storage.schemas import SCHEMAS
+
+    # 1. Hardlink (LNKTYPE) must be rejected
+    hardlink_tar = tmp_path / "hardlink.tar.gz"
+    with tarfile.open(hardlink_tar, "w:gz") as tar:
+        _add_tar_bytes(tar, "seed.txt", b"ok")
+        lnk = tarfile.TarInfo(name="metadata.sqlite")
+        lnk.type = tarfile.LNKTYPE
+        lnk.linkname = "/etc/passwd"
+        tar.addfile(lnk)
+    hl_res = verify_backup_archive(hardlink_tar)
+    assert hl_res.ok is False
+    assert any("hardlink" in err.lower() or "unsafe" in err.lower() for err in hl_res.errors)
+
+    # 2. Empty archive (0 files) must fail
+    empty_tar = tmp_path / "empty.tar.gz"
+    with tarfile.open(empty_tar, "w:gz"):
+        pass
+    empty_res = verify_backup_archive(empty_tar)
+    assert empty_res.ok is False
+    assert any("empty" in err.lower() for err in empty_res.errors)
+
+    # 3. Corrupt experiments.sqlite inside archive must fail
+    bad_exp_tar = tmp_path / "bad-exp.tar.gz"
+    with tarfile.open(bad_exp_tar, "w:gz") as tar:
+        _add_tar_bytes(tar, "research_out/experiments.sqlite", b"not-sqlite-bytes")
+    exp_res = verify_backup_archive(bad_exp_tar)
+    assert exp_res.ok is False
+    assert exp_res.experiments_present is True
+    assert exp_res.experiments_integrity_ok is False
+
+    # 4. Truncated row-group / file and CRC-bitflipped data page inside Parquet must both fail
+    good_pq = tmp_path / "good.parquet"
+    schema = SCHEMAS["binance_trades"]
+    rows = [
+        {
+            "recv_ts_ns": 1_000_000 + i,
+            "monotonic_ns": i + 1,
+            "exchange_ts_ms": 1,
+            "trade_ts_ms": 1,
+            "local_seq": i + 1,
+            "symbol": "BTCUSDT",
+            "agg_trade_id": i + 1,
+            "first_trade_id": i + 1,
+            "last_trade_id": i + 1,
+            "price": 90000.0 + i,
+            "quantity": 0.5,
+            "is_buyer_maker": False,
+        }
+        for i in range(500)
+    ]
+    pq.write_table(
+        pa.Table.from_pylist(rows, schema=schema),
+        good_pq,
+        compression="zstd",
+        row_group_size=250,
+        write_page_checksum=True,
+    )
+    raw_pq = bytearray(good_pq.read_bytes())
+    assert len(raw_pq) > 512
+
+    # 4a. Bitflip inside data page caught by page_checksum_verification=True
+    corrupt_crc_pq = bytearray(raw_pq)
+    mid = len(corrupt_crc_pq) // 3
+    for j in range(mid, min(mid + 64, len(corrupt_crc_pq) - 64)):
+        corrupt_crc_pq[j] ^= 0xFF
+
+    # 4b. Truncated multi-row-group Parquet file
+    truncated_pq = bytes(raw_pq[: len(raw_pq) // 2])
+
+    trunc_tar = tmp_path / "corrupt-rg.tar.gz"
+    with tarfile.open(trunc_tar, "w:gz") as tar:
+        _add_tar_bytes(
+            tar,
+            "raw/source=binance/table=binance_trades/date=2026-12-15/corrupt_crc.parquet",
+            bytes(corrupt_crc_pq),
+        )
+        _add_tar_bytes(
+            tar,
+            "raw/source=binance/table=binance_trades/date=2026-12-15/truncated.parquet",
+            truncated_pq,
+        )
+    trunc_res = verify_backup_archive(trunc_tar)
+    assert trunc_res.ok is False
+    assert trunc_res.parquet_files_checked == 2
+    assert trunc_res.parquet_files_corrupted == 2
