@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 import structlog
 
-from plopp.config import PolymarketConfig
+from plopp.config import PolymarketConfig, effective_timeframes
 from plopp.storage.metadata_db import MetadataDB
 from plopp.storage.parquet_writer import ParquetBatchWriter
 from plopp.telemetry.clock import now_ns
@@ -161,7 +161,7 @@ def parse_gamma_event(event: dict[str, Any], asset: str, timeframe: str, recv_ts
 
 
 class PolymarketDiscovery:
-    """Auto-discovers active/upcoming BTC 15m markets, snapshots fees, and tracks resolutions."""
+    """Auto-discovers active/upcoming Polymarket Up/Down markets, snapshots fees, and tracks resolutions."""
 
     def __init__(
         self,
@@ -298,27 +298,34 @@ class PolymarketDiscovery:
             log.info("resumed_unresolved_markets", count=len(rows))
 
     async def discover_once(self) -> None:
-        now_s = int(time.time())
-        interval = self._cfg.interval_seconds
-        current_start = (now_s // interval) * interval
-        seconds_to_next = (current_start + interval) - now_s
-        include_next = seconds_to_next <= self._cfg.pre_subscribe_lead_seconds
+        now_wall = time.time()
+        now_s = int(now_wall)
+        timeframes = effective_timeframes(self._cfg)
 
-        candidates = compute_window_slugs(
-            now_s=now_s,
-            asset=self._cfg.asset,
-            timeframe=self._cfg.timeframe,
-            interval_seconds=interval,
-            include_next=include_next,
-        )
+        # Track slug -> (asset, timeframe) so simultaneous timeframes (e.g. 15m + 5m)
+        # do not overwrite each other's timeframe during discovery or resolution re-polling.
+        slug_targets: dict[str, tuple[str, str]] = {}
+        for tf, interval in timeframes:
+            current_start = (now_s // interval) * interval
+            seconds_to_next = (current_start + interval) - now_s
+            include_next = seconds_to_next <= self._cfg.pre_subscribe_lead_seconds
+
+            candidates = compute_window_slugs(
+                now_s=now_s,
+                asset=self._cfg.asset,
+                timeframe=tf,
+                interval_seconds=interval,
+                include_next=include_next,
+            )
+            for _, slug in candidates:
+                slug_targets.setdefault(slug, (self._cfg.asset, tf))
 
         # Re-poll known unresolved markets respecting resolution_poll_seconds and expiry age limit
-        slugs_to_poll = [slug for _, slug in candidates]
-        now_wall = time.time()
         now_mono = time.monotonic()
         max_poll_age_s = max(0.0, self._cfg.max_unresolved_poll_hours * 3600.0)
+        default_tf = timeframes[0][0]
         for slug, m in list(self._known_markets.items()):
-            if m.get("winning_outcome") is not None or slug in slugs_to_poll:
+            if m.get("winning_outcome") is not None or slug in slug_targets:
                 continue
             if m.get("resolution_status") == "voided_or_stale":
                 continue
@@ -335,17 +342,20 @@ class PolymarketDiscovery:
             if last_p is not None and (now_mono - last_p) < self._cfg.resolution_poll_seconds:
                 continue
             self._last_resolution_poll[slug] = now_mono
-            slugs_to_poll.append(slug)
+            slug_targets[slug] = (
+                str(m.get("asset") or self._cfg.asset),
+                str(m.get("timeframe") or default_tf),
+            )
 
         new_active: dict[str, ActiveTokenMeta] = {}
 
-        for slug in slugs_to_poll:
+        for slug, (asset, tf) in slug_targets.items():
             ev = await self._fetch_event_by_slug(slug)
             if ev is None:
                 continue
             recv_ts_ns, mono_ns = now_ns()
             try:
-                parsed = parse_gamma_event(ev, self._cfg.asset, self._cfg.timeframe, recv_ts_ns)
+                parsed = parse_gamma_event(ev, asset, tf, recv_ts_ns)
             except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
                 log.warning("gamma_parse_error", slug=slug, error=str(exc))
                 continue

@@ -2,12 +2,43 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_TIMEFRAME_SECONDS: dict[str, int] = {
+    "5m": 300,
+    "15m": 900,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
+}
+_TIMEFRAME_UNIT_SECONDS: dict[str, int] = {
+    "m": 60,
+    "h": 3600,
+    "d": 86400,
+}
+_TIMEFRAME_RE = re.compile(r"^(\d+)([mhd])$")
+
+
+def timeframe_to_seconds(timeframe: str) -> int:
+    """Convert a timeframe string (e.g. '5m', '15m', '1h', '4h', '1d') to seconds."""
+    if not isinstance(timeframe, str):
+        raise TypeError(f"Unsupported timeframe type: {type(timeframe).__name__}")
+    norm = timeframe.strip().lower()
+    if norm in _TIMEFRAME_SECONDS:
+        return _TIMEFRAME_SECONDS[norm]
+    match = _TIMEFRAME_RE.fullmatch(norm)
+    if match is None:
+        raise ValueError(f"Unsupported timeframe format: {timeframe!r}")
+    count = int(match.group(1))
+    if count <= 0:
+        raise ValueError(f"Timeframe duration must be positive: {timeframe!r}")
+    return count * _TIMEFRAME_UNIT_SECONDS[match.group(2)]
 
 
 class PolymarketConfig(BaseModel):
@@ -17,6 +48,7 @@ class PolymarketConfig(BaseModel):
     asset: str = "btc"
     timeframe: str = "15m"
     interval_seconds: int = 900
+    timeframes: list[str] = Field(default_factory=lambda: ["15m"])
     discovery_poll_seconds: float = 15.0
     pre_subscribe_lead_seconds: float = 120.0
     post_expiry_grace_seconds: float = 90.0
@@ -28,6 +60,22 @@ class PolymarketConfig(BaseModel):
     data_stall_timeout_seconds: float = 60.0
     book_resync_interval_seconds: float = 300.0
     rest_timeout_seconds: float = 10.0
+
+
+def effective_timeframes(cfg: PolymarketConfig) -> list[tuple[str, int]]:
+    """Resolve configured timeframes into deduplicated (timeframe, interval_seconds) pairs."""
+    use_list = "timeframes" in cfg.model_fields_set or cfg.timeframes != ["15m"]
+    raw_timeframes = cfg.timeframes if (use_list and cfg.timeframes) else [cfg.timeframe]
+
+    resolved: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for tf in raw_timeframes:
+        norm = tf.strip().lower()
+        secs = timeframe_to_seconds(norm)
+        if norm not in seen:
+            seen.add(norm)
+            resolved.append((norm, secs))
+    return resolved
 
 
 class BinanceConfig(BaseModel):
