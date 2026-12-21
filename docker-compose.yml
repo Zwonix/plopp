@@ -60,3 +60,48 @@ services:
       options:
         max-size: "25m"
         max-file: "5"
+
+  compactor:
+    build: .
+    container_name: plopp-compactor
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 512m
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - TZ=UTC
+      - PLOPP_LOG_FORMAT=${PLOPP_LOG_FORMAT:-json}
+    command: ["compact", "--config", "/app/config/default.yaml", "--watch", "--interval", "1800"]
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "25m"
+        max-file: "5"
+
+  backup:
+    build: .
+    container_name: plopp-backup
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 512m
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - TZ=UTC
+      - PLOPP_LOG_FORMAT=${PLOPP_LOG_FORMAT:-json}
+    command: ["backup", "--config", "/app/config/default.yaml", "--loop"]
+    volumes:
+      - ./data:/app/data
+      - ./backups:/app/backups
+      - ./config:/app/config:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "25m"
+        max-file: "5"

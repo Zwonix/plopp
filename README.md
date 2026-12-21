@@ -85,34 +85,92 @@ python run_plopp.py
 .\.venv\Scripts\python.exe -m plopp.cli replay --speed 0 --limit 50
 
 # Create compressed backup of closed UTC date partitions + online WAL SQLite snapshots
-.\.venv\Scripts\python.exe -m plopp.cli backup --keep-last 14
+.\.venv\Scripts\python.exe -m plopp.cli backup --once --keep-last 14
 
 # Run continuous daily scheduled backups (00:05 UTC) retaining the newest 14 archives
-.\.venv\Scripts\python.exe -m plopp.cli backup --daily --keep-last 14
+.\.venv\Scripts\python.exe -m plopp.cli backup --loop --keep-last 14
+
+# Verify the latest backup archive in an isolated temp directory (SQLite + Parquet)
+.\.venv\Scripts\python.exe -m plopp.cli restore-check --backups-dir ./backups
+
+# Compact closed UTC days and completed intraday hours (add --dry-run to preview)
+.\.venv\Scripts\python.exe -m plopp.cli compact --dry-run
+.\.venv\Scripts\python.exe -m plopp.cli compact --watch --interval 1800
 ```
 
 ---
 
-## Docker & VPS Deployment (Region Latency Comparison & Safe Remote Access)
+## Docker & VPS Deployment Runbook
 
 Deploy on a Linux VPS (e.g., Frankfurt `eu-central-fra`, London `eu-west-lon`, Dublin `eu-west-dub`, Ashburn `us-east-iad`):
 
-1. Ensure host time sync is active (`chrony` or `systemd-timesyncd`) on the VPS:
-   ```bash
-   chronyc tracking
-   ```
-2. Set `PLOPP_REGION` in `.env` (e.g., `PLOPP_REGION=eu-west-lon`).
-3. Start the isolated `recorder` and `dashboard` containers (built reproducibly from `python:3.12.8-slim` + `requirements-lock.txt`, `TZ=UTC`, `stop_grace_period: 30s`, bounded memory limits):
-   ```bash
-   docker compose up -d --build
-   docker compose logs -f recorder
-   ```
-4. **Access the dashboard safely via SSH tunnel** (recommended — keep `dashboard_host` bound to `127.0.0.1` instead of exposing port `8787` publicly):
-   ```bash
-   ssh -N -L 8787:127.0.0.1:8787 user@your-vps
-   ```
-   Then open `http://127.0.0.1:8787` locally. If you must expose it behind a reverse proxy, set `PLOPP_TELEMETRY__DASHBOARD_AUTH_TOKEN` in `.env` to require `POST /api/auth` (`HttpOnly; SameSite=Strict` session cookie) or Bearer/Basic headers on all UI and API routes (never via URL query tokens; `/health` and `/api/auth` stay open for login/uptime monitors).
-5. Compare measured `endpoint_rtt_ms` across VPS regions in `data/metadata.sqlite` (`latency_probes` table) or via `plopp quality-report` to see Polymarket CLOB vs Binance REST round-trip latencies from each location.
+### 1. Host Firewall (UFW Checklist)
+Lock down inbound ports before starting services — **never expose port `8787` publicly**:
+```bash
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow OpenSSH
+sudo ufw enable
+sudo ufw status verbose
+```
+`docker-compose.yml` binds the dashboard strictly to `127.0.0.1:8787:8787` so it is unreachable from external network interfaces.
+
+### 2. Host Time Sync Verification (`chrony`)
+Verify host NTP discipline is active so container wall-clock timestamps stay accurate:
+```bash
+sudo systemctl status chrony
+chronyc tracking
+chronyc sources -v
+```
+Confirm `Leap status : Normal` and low `System time` offset (recorder `clock_drift` probes also fall back to SNTP UDP against `pool.ntp.org`).
+
+### 3. Configure & Start All Compose Services (`recorder`, `dashboard`, `compactor`, `backup`)
+Set `PLOPP_REGION` (e.g., `PLOPP_REGION=eu-west-lon`) and optional alert webhooks in `.env`, then start the stack:
+```bash
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps
+docker compose logs -f recorder
+```
+`docker-compose.yml` runs four isolated services built from `python:3.12.8-slim` + `requirements-lock.txt` with `TZ=UTC` and `restart: unless-stopped`:
+- **`recorder`** (`plopp-recorder`, `mem_limit: 512m`): headless market-data recorder (`record --config /app/config/default.yaml --no-dashboard`).
+- **`dashboard`** (`plopp-dashboard`, `mem_limit: 384m`): read-only web UI bound to `127.0.0.1:8787:8787` with `./data`, `./backups`, `./research_out` mounted `:ro`.
+- **`compactor`** (`plopp-compactor`, `mem_limit: 512m`): runs `compact --config /app/config/default.yaml --watch --interval 1800` sharing `./data:/app/data`, losslessly compacting completed UTC hours and closed days under an OS file lock (`.compact.lock`).
+- **`backup`** (`plopp-backup`, `mem_limit: 512m`): runs `backup --config /app/config/default.yaml --loop` sharing `./data:/app/data` and `./backups:/app/backups` to write daily compressed `.tar.gz` archives at `00:05 UTC` and prune older archives.
+
+### 4. Log Rotation
+Every service configures Docker `json-file` log rotation (`max-size: "25m"`, `max-file: "5"` — capped at 125 MB per container) to prevent disk exhaustion during multi-week soak runs.
+
+### 5. Safe Remote Dashboard Access (SSH Tunnel)
+Access the dashboard locally over SSH port forwarding (do not open `8787` in UFW):
+```bash
+ssh -N -L 8787:127.0.0.1:8787 user@your-vps
+```
+Then open `http://127.0.0.1:8787` in your browser. If you ever place it behind a TLS reverse proxy, set `PLOPP_TELEMETRY__DASHBOARD_AUTH_TOKEN` in `.env` to require `POST /api/auth` (`HttpOnly; SameSite=Strict` session cookie) or Bearer/Basic headers on all UI and API routes (never via URL query tokens; `/health` and `/api/auth` stay open for login/uptime monitors).
+
+### 6. Compaction & Backup Restore Drill
+Run compaction manually when inspecting or reclaiming space on disk:
+```bash
+# Preview eligible closed UTC days and completed past hours without modifying files
+plopp compact --config /app/config/default.yaml --dry-run
+
+# Compact closed days + completed intraday hours once (add --no-hourly for closed days only)
+plopp compact --config /app/config/default.yaml
+```
+Perform a non-destructive backup restore drill regularly (extracts into an isolated temporary directory, runs SQLite `PRAGMA integrity_check`, checks `markets` row count, and reads every `.parquet` file via PyArrow; exits `0` when valid and non-zero on corruption or missing archives):
+```bash
+# Verify the newest archive in ./backups
+plopp restore-check --backups-dir ./backups
+
+# Verify a specific archive
+plopp restore-check --archive ./backups/plopp-backup-YYYY-MM-DD.tar.gz
+
+# Or run the drill inside the Compose environment
+docker compose run --rm --no-deps backup restore-check --config /app/config/default.yaml
+```
+
+### 7. Compare VPS Region Latency
+Compare measured `endpoint_rtt_ms` across VPS regions in `data/metadata.sqlite` (`latency_probes` table) or via `plopp quality-report` to see Polymarket CLOB vs Binance REST round-trip latencies from each location.
 
 ---
 

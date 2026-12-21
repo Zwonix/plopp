@@ -20,7 +20,12 @@ from plopp.dashboard.quality import (
 )
 from plopp.recorder import RecorderOrchestrator
 from plopp.replay.replayer import MarketDataReplayer
-from plopp.storage.backup import create_backup, run_daily_backup_loop
+from plopp.storage.backup import (
+    create_backup,
+    find_latest_backup,
+    run_daily_backup_loop,
+    verify_backup_archive,
+)
 from plopp.storage.compaction import (
     CompactionResult,
     compact_closed_hours,
@@ -161,6 +166,13 @@ def backup(
         bool,
         typer.Option("--daily", help="Keep running and execute daily scheduled backups at 00:05 UTC."),
     ] = False,
+    loop: Annotated[
+        bool,
+        typer.Option(
+            "--loop/--once",
+            help="Keep running daily scheduled backups at 00:05 UTC (default: --once).",
+        ),
+    ] = False,
     keep_last: Annotated[
         int,
         typer.Option("--keep-last", help="Number of daily .tar.gz archives to retain."),
@@ -170,18 +182,21 @@ def backup(
     cfg = load_config(config)
     configure_logging(cfg.log_level, cfg.log_format)
     exp_db = Path("research_out/experiments.sqlite")
-    if daily:
+    if daily or loop:
         typer.echo("Starting daily backup scheduler (00:05 UTC, Ctrl+C to stop)...")
-        asyncio.run(
-            run_daily_backup_loop(
-                raw_dir=cfg.raw_data_dir,
-                metadata_db_path=cfg.metadata_db_path,
-                backup_dir=cfg.backup_dir,
-                experiments_db_path=exp_db,
-                keep_last=keep_last,
-                run_immediately=True,
+        try:
+            asyncio.run(
+                run_daily_backup_loop(
+                    raw_dir=cfg.raw_data_dir,
+                    metadata_db_path=cfg.metadata_db_path,
+                    backup_dir=cfg.backup_dir,
+                    experiments_db_path=exp_db,
+                    keep_last=keep_last,
+                    run_immediately=True,
+                )
             )
-        )
+        except KeyboardInterrupt:
+            pass
         return
 
     archive = create_backup(
@@ -193,6 +208,64 @@ def backup(
         keep_last=keep_last,
     )
     typer.echo(f"Backup written to {archive}")
+
+
+@app.command("restore-check")
+def restore_check(
+    config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to YAML config file.")] = None,
+    archive: Annotated[
+        Path | None,
+        typer.Option(
+            "--archive",
+            "-a",
+            help="Specific backup .tar.gz archive to verify (default: latest archive in --backups-dir).",
+        ),
+    ] = None,
+    backups_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--backups-dir",
+            help="Directory containing backup archives when --archive is omitted (default: config backup_dir).",
+        ),
+    ] = None,
+    check_parquet: Annotated[
+        bool,
+        typer.Option(
+            "--check-parquet/--no-check-parquet",
+            help="Verify every extracted .parquet file with PyArrow.",
+        ),
+    ] = True,
+) -> None:
+    """Safely extract a backup archive into a temporary directory and verify SQLite + Parquet integrity."""
+    cfg = load_config(config)
+    target_archive = archive
+    if target_archive is None:
+        search_dir = backups_dir if backups_dir is not None else cfg.backup_dir
+        target_archive = find_latest_backup(search_dir)
+        if target_archive is None:
+            typer.echo(f"Restore check FAILED: no backup archive found in {search_dir}")
+            raise typer.Exit(code=1)
+
+    res = verify_backup_archive(target_archive, check_parquet=check_parquet)
+    sqlite_summary = (
+        f"{res.sqlite_integrity} (markets={res.markets_count})"
+        if res.metadata_present
+        else "not present"
+    )
+    pq_summary = (
+        f"{res.parquet_files_ok}/{res.parquet_files_checked} files ok, "
+        f"{res.parquet_rows_verified} rows, {res.parquet_files_corrupted} corrupted"
+        if check_parquet
+        else "skipped"
+    )
+    status = "OK" if res.ok else "FAILED"
+    typer.echo(f"Restore check {status}: {res.archive_path}")
+    typer.echo(f"  SQLite metadata.sqlite: {sqlite_summary}")
+    typer.echo(f"  Parquet verification: {pq_summary}")
+    if not res.ok:
+        for err in res.errors:
+            typer.echo(f"  Error: {err}")
+        raise typer.Exit(code=1)
 
 
 def _echo_compaction_results(results: list[CompactionResult], label: str) -> None:
