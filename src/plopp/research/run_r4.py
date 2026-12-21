@@ -38,6 +38,7 @@ from plopp.research.simulator import (
     simulate_maker_fill,
 )
 from plopp.research.stats import (
+    required_sample_size_binary,
     stratify_amendment1_regimes,
     summarize_simulation,
 )
@@ -103,7 +104,7 @@ class PassiveMakerStrategy(Strategy):
                 improved = round(bb + self.quote_offset_ticks * tick, 6)
                 limit_px = improved if improved < ba - 1e-9 else bb
             elif self.quote_offset_ticks < 0:
-                limit_px = round(max(0.01, bb + self.quote_offset_ticks * tick), 6)
+                limit_px = round(max(tick, bb + self.quote_offset_ticks * tick), 6)
             else:
                 limit_px = bb
 
@@ -144,23 +145,43 @@ def find_adverse_spot_cancel_ts_ns(
     exec_ts_ns: int,
     expiry_ts_ns: int,
     jump_bps: float,
+    spot_entry_ts_ns: int | None = None,
+    max_spot_gap_s: float | None = None,
 ) -> int | None:
-    """Return first timestamp where Binance spot moves adversely by >= jump_bps against the quote."""
-    if spot_entry_price <= 0.0 or jump_bps <= 0.0:
+    """Return first timestamp where Binance spot moves adversely by >= jump_bps (or goes stale) against the quote."""
+    if spot_entry_price <= 0.0 or not math.isfinite(spot_entry_price) or jump_bps <= 0.0:
         return None
-    start_idx = bisect.bisect_right(spot_ts, decision_ts_ns)
-    end_idx = bisect.bisect_right(spot_ts, expiry_ts_ns)
+    n_rows = min(len(spot_rows), len(spot_ts))
+    start_idx = bisect.bisect_right(spot_ts, decision_ts_ns, 0, n_rows)
+    end_idx = bisect.bisect_right(spot_ts, expiry_ts_ns, 0, n_rows)
     is_long_up = (outcome == "Up" and side.upper() == "BUY") or (
         outcome == "Down" and side.upper() == "SELL"
     )
+    max_gap_ns = int(max_spot_gap_s * 1_000_000_000) if (max_spot_gap_s is not None and max_spot_gap_s > 0.0) else None
+    prev_ts_ns = (
+        int(spot_entry_ts_ns)
+        if spot_entry_ts_ns is not None
+        else (int(spot_ts[start_idx - 1]) if start_idx > 0 else decision_ts_ns)
+    )
+
     for row in spot_rows[start_idx:end_idx]:
+        t_ns = int(row["recv_ts_ns"])
+        if max_gap_ns is not None and (t_ns - prev_ts_ns) > max_gap_ns:
+            return max(exec_ts_ns, prev_ts_ns + max_gap_ns)
         px = row.get("mid_price")
-        if px is None or float(px) <= 0.0:
+        if px is None:
             continue
-        ret_bps = ((float(px) - spot_entry_price) / spot_entry_price) * 10_000.0
+        px_f = float(px)
+        if not math.isfinite(px_f) or px_f <= 0.0:
+            continue
+        prev_ts_ns = t_ns
+        ret_bps = ((px_f - spot_entry_price) / spot_entry_price) * 10_000.0
         adverse = (ret_bps <= -jump_bps) if is_long_up else (ret_bps >= jump_bps)
         if adverse:
-            return max(exec_ts_ns, int(row["recv_ts_ns"]))
+            return max(exec_ts_ns, t_ns)
+
+    if max_gap_ns is not None and (expiry_ts_ns - prev_ts_ns) > max_gap_ns:
+        return max(exec_ts_ns, prev_ts_ns + max_gap_ns)
     return None
 
 
@@ -234,7 +255,7 @@ def _mark_price_asof(
     target_ts_ns: int,
     fallback_price: float,
 ) -> float:
-    """Best available mark price at target_ts_ns from snapshot/delta mid or newer trades."""
+    """Best available post-fill mark price at target_ts_ns (never leaks stale pre-fill quotes)."""
     book = reconstruct_book_asof(
         snaps=snaps,
         snap_ts=snap_ts,
@@ -243,22 +264,157 @@ def _mark_price_asof(
         target_ts_ns=target_ts_ns,
     )
     book_mid = float(book.mid_price) if (book.synced and book.mid_price is not None) else None
-    book_ts = int(book.recv_ts_ns) if book_mid is not None else 0
+    book_ts = int(book.recv_ts_ns) if book_mid is not None else -1
 
     t_idx = bisect.bisect_right(trade_ts, target_ts_ns) - 1
     tr_px: float | None = None
-    tr_ts = 0
+    tr_ts = -1
     if t_idx >= 0 and int(trades[t_idx]["recv_ts_ns"]) >= fill_ts_ns:
         tr_px = float(trades[t_idx]["price"])
         tr_ts = int(trades[t_idx]["recv_ts_ns"])
 
     if tr_px is not None and tr_ts > book_ts and tr_ts > fill_ts_ns:
         return tr_px
-    if book_mid is not None:
+    if book_mid is not None and book_ts >= fill_ts_ns:
         return book_mid
     if tr_px is not None:
         return tr_px
     return fallback_price
+
+
+def _prepare_r4_replay_cache(
+    *,
+    markets: list[dict[str, Any]],
+    spot_rows: list[dict[str, Any]],
+    poly_snaps_by_slug: dict[str, dict[str, list[dict[str, Any]]]],
+    poly_trades_by_slug: dict[str, list[dict[str, Any]]],
+    binance_trades: list[dict[str, Any]],
+    fee_engine: TimeVersionedFeeEngine,
+    decision_offset_from_end_s: float,
+    poly_deltas_by_slug: dict[str, dict[str, list[dict[str, Any]]]] | None,
+) -> dict[str, Any]:
+    """Precompute timestamp vectors, trade splits, and decision-time contexts once across R4 trials."""
+    spot_ts = [int(r["recv_ts_ns"]) for r in spot_rows]
+    bt_ts = [int(r["recv_ts_ns"]) for r in binance_trades]
+
+    market_entries: list[dict[str, Any]] = []
+    seen_slugs: set[str] = set()
+    offset_ns = int(decision_offset_from_end_s * 1_000_000_000)
+
+    for m in markets:
+        win_out = m.get("winning_outcome")
+        strike = m.get("price_to_beat")
+        if win_out not in ("Up", "Down") or strike is None or float(strike) <= 0.0:
+            continue
+        slug = m["slug"]
+        if slug in seen_slugs:
+            continue
+        seen_slugs.add(slug)
+
+        w_start = int(m["start_ts_ns"])
+        w_end = int(m["end_ts_ns"])
+        dec_ts = w_end - offset_ns
+        dec_dt = dt.datetime.fromtimestamp(dec_ts // 1_000_000_000, tz=dt.UTC)
+        day_utc = dec_dt.strftime("%Y-%m-%d")
+        utc_hour = dec_dt.hour
+
+        s_end = bisect.bisect_right(spot_ts, dec_ts)
+        if s_end == 0:
+            continue
+        pit_spots = spot_rows[max(0, s_end - 120) : s_end]
+        bt_end = bisect.bisect_right(bt_ts, dec_ts)
+        bt_start = bisect.bisect_left(bt_ts, dec_ts - 35_000_000_000, 0, bt_end)
+        pit_bt = binance_trades[bt_start:bt_end]
+
+        s_snaps = poly_snaps_by_slug.get(slug, {})
+        up_rows = s_snaps.get("Up", [])
+        dn_rows = s_snaps.get("Down", [])
+        up_ts = [int(r["recv_ts_ns"]) for r in up_rows]
+        dn_ts = [int(r["recv_ts_ns"]) for r in dn_rows]
+        s_deltas = (poly_deltas_by_slug or {}).get(slug, {})
+        up_deltas = s_deltas.get("Up", [])
+        dn_deltas = s_deltas.get("Down", [])
+        up_d_ts = [int(r["recv_ts_ns"]) for r in up_deltas]
+        dn_d_ts = [int(r["recv_ts_ns"]) for r in dn_deltas]
+
+        up_row = find_asof_row(up_rows, up_ts, dec_ts)
+        up_view = reconstruct_book_asof(
+            snaps=up_rows, snap_ts=up_ts, deltas=up_deltas, delta_ts=up_d_ts, target_ts_ns=dec_ts
+        )
+        dn_view = reconstruct_book_asof(
+            snaps=dn_rows, snap_ts=dn_ts, deltas=dn_deltas, delta_ts=dn_d_ts, target_ts_ns=dec_ts
+        )
+
+        raw_trades = poly_trades_by_slug.get(slug, [])
+        slug_trades = sorted(raw_trades, key=lambda r: int(r["recv_ts_ns"])) if raw_trades else []
+        slug_trade_ts = [int(r["recv_ts_ns"]) for r in slug_trades]
+        pt_end = bisect.bisect_right(slug_trade_ts, dec_ts)
+        pit_pt = slug_trades[:pt_end]
+
+        feats = extract_pit_features_asof(
+            decision_ts_ns=dec_ts,
+            spot_rows=pit_spots,
+            poly_up_books=[up_row] if up_row else [],
+            poly_trades=pit_pt,
+            binance_trades=pit_bt,
+        )
+        if feats["spot_price"] is None:
+            continue
+
+        sched = fee_engine.get_schedule_asof(dec_ts)
+        ctx = DecisionContext(
+            decision_ts_ns=dec_ts,
+            market_slug=slug,
+            condition_id=str(m["condition_id"]),
+            asset=str(m.get("asset", "btc")),
+            strike_price=float(strike),
+            window_start_ts_ns=w_start,
+            window_end_ts_ns=w_end,
+            seconds_to_expiry=decision_offset_from_end_s,
+            tick_size=float(m.get("tick_size") or 0.01),
+            min_order_size=float(m.get("min_order_size") or 5.0),
+            fee_schedule=sched,
+            spot_price=float(feats["spot_price"]),
+            spot_recv_ts_ns=int(feats["spot_recv_ts_ns"]),
+            realized_vol_per_sqrt_s=float(feats["vol_per_sqrt_s"]),
+            up_book=up_view,
+            down_book=dn_view,
+            features=feats,
+        )
+        p_phi_up = naive_phi_prob(ctx, twap_correction=True)
+
+        trades_by_outcome: dict[str, tuple[list[dict[str, Any]], list[int]]] = {}
+        for outc in ("Up", "Down"):
+            ot = [tr for tr in slug_trades if tr.get("outcome") in (outc, None)]
+            trades_by_outcome[outc] = (ot, [int(tr["recv_ts_ns"]) for tr in ot])
+
+        market_entries.append(
+            {
+                "slug": slug,
+                "winning_outcome": win_out,
+                "w_end": w_end,
+                "dec_ts": dec_ts,
+                "day_utc": day_utc,
+                "utc_hour": utc_hour,
+                "up_rows": up_rows,
+                "up_ts": up_ts,
+                "up_deltas": up_deltas,
+                "up_d_ts": up_d_ts,
+                "dn_rows": dn_rows,
+                "dn_ts": dn_ts,
+                "dn_deltas": dn_deltas,
+                "dn_d_ts": dn_d_ts,
+                "up_view": up_view,
+                "dn_view": dn_view,
+                "feats": feats,
+                "sched": sched,
+                "ctx": ctx,
+                "p_phi_up": p_phi_up,
+                "trades_by_outcome": trades_by_outcome,
+            }
+        )
+
+    return {"spot_ts": spot_ts, "market_entries": market_entries}
 
 
 def run_maker_replay(
@@ -280,6 +436,7 @@ def run_maker_replay(
     git_commit: str = "unknown",
     config_hash: str = "r4",
     poly_deltas_by_slug: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
+    _prepared_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Replay passive maker quoting across markets under queue_mode and rebate settings."""
     if queue_mode not in QUEUE_MODES:
@@ -291,13 +448,24 @@ def run_maker_replay(
         equity_usd=risk_config.bankroll_usd,
         peak_equity_usd=risk_config.bankroll_usd,
     )
-    spot_ts = [int(r["recv_ts_ns"]) for r in spot_rows]
-    bt_ts = [int(r["recv_ts_ns"]) for r in binance_trades]
     effective_cancel_lat_ns = (
         int(cancel_latency_ns)
         if cancel_latency_ns is not None
         else int(max(1.0, latency_ms) * 1_000_000)
     )
+
+    cache = _prepared_cache or _prepare_r4_replay_cache(
+        markets=markets,
+        spot_rows=spot_rows,
+        poly_snaps_by_slug=poly_snaps_by_slug,
+        poly_trades_by_slug=poly_trades_by_slug,
+        binance_trades=binance_trades,
+        fee_engine=fee_engine,
+        decision_offset_from_end_s=decision_offset_from_end_s,
+        poly_deltas_by_slug=poly_deltas_by_slug,
+    )
+    spot_ts: list[int] = cache["spot_ts"]
+    market_entries: list[dict[str, Any]] = cache["market_entries"]
 
     decisions: list[dict[str, Any]] = []
     f_probs: list[float] = []
@@ -319,81 +487,24 @@ def run_maker_replay(
     adverse_fills = 0
     rebate_usd = 0.0
 
-    for m in markets:
-        if not m.get("winning_outcome") or m.get("price_to_beat") is None:
-            continue
-        slug = m["slug"]
-        w_start = int(m["start_ts_ns"])
-        w_end = int(m["end_ts_ns"])
-        dec_ts = w_end - int(decision_offset_from_end_s * 1_000_000_000)
-        day_utc = dt.datetime.fromtimestamp(dec_ts // 1_000_000_000, tz=dt.UTC).strftime("%Y-%m-%d")
-        utc_hour = dt.datetime.fromtimestamp(dec_ts // 1_000_000_000, tz=dt.UTC).hour
-        portfolio.reset_day_if_needed(day_utc)
+    for entry in market_entries:
+        slug = entry["slug"]
+        win_out = entry["winning_outcome"]
+        w_end = entry["w_end"]
+        dec_ts = entry["dec_ts"]
+        utc_hour = entry["utc_hour"]
+        portfolio.reset_day_if_needed(entry["day_utc"])
 
-        s_end = bisect.bisect_right(spot_ts, dec_ts)
-        if s_end == 0:
-            continue
-        pit_spots = spot_rows[max(0, s_end - 120) : s_end]
-        bt_end = bisect.bisect_right(bt_ts, dec_ts)
-        bt_start = bisect.bisect_left(bt_ts, dec_ts - 35_000_000_000, 0, bt_end)
-        pit_bt = binance_trades[bt_start:bt_end]
+        up_view = entry["up_view"]
+        feats = entry["feats"]
+        sched = entry["sched"]
+        ctx: DecisionContext = entry["ctx"]
+        p_phi_up = entry["p_phi_up"]
 
-        up_rows = poly_snaps_by_slug.get(slug, {}).get("Up", [])
-        dn_rows = poly_snaps_by_slug.get(slug, {}).get("Down", [])
-        up_ts = [int(r["recv_ts_ns"]) for r in up_rows]
-        dn_ts = [int(r["recv_ts_ns"]) for r in dn_rows]
-        s_deltas = (poly_deltas_by_slug or {}).get(slug, {})
-        up_deltas = s_deltas.get("Up", [])
-        dn_deltas = s_deltas.get("Down", [])
-        up_d_ts = [int(r["recv_ts_ns"]) for r in up_deltas]
-        dn_d_ts = [int(r["recv_ts_ns"]) for r in dn_deltas]
-
-        up_row = find_asof_row(up_rows, up_ts, dec_ts)
-        up_view = reconstruct_book_asof(
-            snaps=up_rows, snap_ts=up_ts, deltas=up_deltas, delta_ts=up_d_ts, target_ts_ns=dec_ts
-        )
-        dn_view = reconstruct_book_asof(
-            snaps=dn_rows, snap_ts=dn_ts, deltas=dn_deltas, delta_ts=dn_d_ts, target_ts_ns=dec_ts
-        )
-        slug_trades = sorted(poly_trades_by_slug.get(slug, []), key=lambda r: int(r["recv_ts_ns"]))
-        pit_pt = [r for r in slug_trades if int(r["recv_ts_ns"]) <= dec_ts]
-
-        feats = extract_pit_features_asof(
-            decision_ts_ns=dec_ts,
-            spot_rows=pit_spots,
-            poly_up_books=[up_row] if up_row else [],
-            poly_trades=pit_pt,
-            binance_trades=pit_bt,
-        )
-        if feats["spot_price"] is None:
-            continue
-
-        sched = fee_engine.get_schedule_asof(dec_ts)
-        ctx = DecisionContext(
-            decision_ts_ns=dec_ts,
-            market_slug=slug,
-            condition_id=str(m["condition_id"]),
-            asset=str(m.get("asset", "btc")),
-            strike_price=float(m["price_to_beat"]),
-            window_start_ts_ns=w_start,
-            window_end_ts_ns=w_end,
-            seconds_to_expiry=decision_offset_from_end_s,
-            tick_size=float(m.get("tick_size") or 0.01),
-            min_order_size=float(m.get("min_order_size") or 5.0),
-            fee_schedule=sched,
-            spot_price=float(feats["spot_price"]),
-            spot_recv_ts_ns=int(feats["spot_recv_ts_ns"]),
-            realized_vol_per_sqrt_s=float(feats["vol_per_sqrt_s"]),
-            up_book=up_view,
-            down_book=dn_view,
-            features=feats,
-        )
-
-        p_phi_up = naive_phi_prob(ctx, twap_correction=True)
         if up_view.synced and up_view.mid_price is not None:
             f_probs.append(p_phi_up)
             m_probs.append(float(up_view.mid_price))
-            y_list.append(1 if m["winning_outcome"] == "Up" else 0)
+            y_list.append(1 if win_out == "Up" else 0)
 
         intent = strategy.on_decision(ctx)
         if intent is None:
@@ -412,7 +523,7 @@ def run_maker_replay(
                     "avg_fill_price": None,
                     "fee_usd": 0.0,
                     "slippage_pp": 0.0,
-                    "realized_outcome": m["winning_outcome"],
+                    "realized_outcome": win_out,
                     "pnl_usd": 0.0,
                     "latency_cost_usd": 0.0,
                     "git_commit": git_commit,
@@ -442,7 +553,7 @@ def run_maker_replay(
                     "avg_fill_price": None,
                     "fee_usd": 0.0,
                     "slippage_pp": 0.0,
-                    "realized_outcome": m["winning_outcome"],
+                    "realized_outcome": win_out,
                     "pnl_usd": 0.0,
                     "latency_cost_usd": 0.0,
                     "git_commit": git_commit,
@@ -458,10 +569,11 @@ def run_maker_replay(
         lat_ms = max(1.0, latency_ms * rng.uniform(0.85, 1.15))
         exec_ts_ns = dec_ts + int(lat_ms * 1_000_000)
 
-        out_snaps = up_rows if intent.outcome == "Up" else dn_rows
-        out_snap_ts = up_ts if intent.outcome == "Up" else dn_ts
-        out_deltas = up_deltas if intent.outcome == "Up" else dn_deltas
-        out_delta_ts = up_d_ts if intent.outcome == "Up" else dn_d_ts
+        is_up = intent.outcome == "Up"
+        out_snaps = entry["up_rows"] if is_up else entry["dn_rows"]
+        out_snap_ts = entry["up_ts"] if is_up else entry["dn_ts"]
+        out_deltas = entry["up_deltas"] if is_up else entry["dn_deltas"]
+        out_delta_ts = entry["up_d_ts"] if is_up else entry["dn_d_ts"]
 
         exec_book = reconstruct_book_asof(
             snaps=out_snaps,
@@ -500,7 +612,7 @@ def run_maker_replay(
                     "avg_fill_price": None,
                     "fee_usd": 0.0,
                     "slippage_pp": 0.0,
-                    "realized_outcome": m["winning_outcome"],
+                    "realized_outcome": win_out,
                     "pnl_usd": 0.0,
                     "latency_cost_usd": 0.0,
                     "git_commit": git_commit,
@@ -517,8 +629,7 @@ def run_maker_replay(
         same_side = exec_book.bids if intent.side.upper() == "BUY" else exec_book.asks
         depth_ahead = sum(sz for px, sz in same_side if abs(px - intent.limit_price) <= 1e-9)
         size_shares = risk_dec.sized_usd / max(0.001, intent.limit_price)
-        outcome_trades = [tr for tr in slug_trades if tr.get("outcome") in (intent.outcome, None)]
-        outcome_trade_ts = [int(tr["recv_ts_ns"]) for tr in outcome_trades]
+        outcome_trades, outcome_trade_ts = entry["trades_by_outcome"][intent.outcome]
 
         cancel_ts_ns: int | None = None
         if strategy.spot_jump_cancel_bps is not None and strategy.spot_jump_cancel_bps > 0.0:
@@ -532,16 +643,25 @@ def run_maker_replay(
                 exec_ts_ns=exec_ts_ns,
                 expiry_ts_ns=w_end,
                 jump_bps=strategy.spot_jump_cancel_bps,
+                spot_entry_ts_ns=ctx.spot_recv_ts_ns,
             )
             if cancel_ts_ns is not None:
                 n_cancelled_by_filter += 1
+
+        active_until_ns = min(
+            w_end,
+            (cancel_ts_ns + effective_cancel_lat_ns) if cancel_ts_ns is not None else w_end,
+        )
+        tr_start = bisect.bisect_left(outcome_trade_ts, exec_ts_ns)
+        tr_end = bisect.bisect_right(outcome_trade_ts, active_until_ns)
+        future_window_trades = outcome_trades[tr_start:tr_end]
 
         fill: FillResult = simulate_maker_fill(
             side=intent.side,
             limit_price=intent.limit_price,
             size_shares=size_shares,
             resting_depth_ahead=depth_ahead,
-            future_trades=outcome_trades,
+            future_trades=future_window_trades,
             entry_ts_ns=exec_ts_ns,
             expiry_ts_ns=w_end,
             fee_schedule=sched,
@@ -551,11 +671,11 @@ def run_maker_replay(
             include_rebate=include_rebate,
         )
 
-        y_out = 1 if m["winning_outcome"] == intent.outcome else 0
+        y_out = 1 if win_out == intent.outcome else 0
         sign = 1.0 if intent.side.upper() == "BUY" else -1.0
-        res_markout = sign * (float(y_out) - intent.limit_price)
 
         if not fill.filled:
+            res_markout = sign * (float(y_out) - intent.limit_price)
             n_unfilled += 1
             unfilled_res_markout.append(res_markout)
             unfilled_wins.append(y_out)
@@ -576,7 +696,7 @@ def run_maker_replay(
                     "avg_fill_price": None,
                     "fee_usd": 0.0,
                     "slippage_pp": 0.0,
-                    "realized_outcome": m["winning_outcome"],
+                    "realized_outcome": win_out,
                     "pnl_usd": 0.0,
                     "latency_cost_usd": 0.0,
                     "git_commit": git_commit,
@@ -589,6 +709,7 @@ def run_maker_replay(
             )
             continue
 
+        res_markout = sign * (float(y_out) - fill.avg_fill_price)
         n_filled += 1
         if fill.partial:
             n_partial_fills += 1
@@ -601,7 +722,7 @@ def run_maker_replay(
                 limit_price=intent.limit_price,
                 size_shares=size_shares,
                 resting_depth_ahead=depth_ahead,
-                future_trades=outcome_trades,
+                future_trades=future_window_trades,
                 entry_ts_ns=exec_ts_ns,
                 expiry_ts_ns=w_end,
                 queue_mode=queue_mode,
@@ -671,7 +792,7 @@ def run_maker_replay(
             filled_shares=fill.filled_shares,
             filled_usd=fill.filled_usd,
             fee_usd=fill.fee_usd,
-            winning_outcome=m["winning_outcome"],
+            winning_outcome=win_out,
         )
         portfolio.record_settlement(
             pnl_usd,
@@ -697,7 +818,7 @@ def run_maker_replay(
                 "avg_fill_price": fill.avg_fill_price,
                 "fee_usd": fill.fee_usd,
                 "slippage_pp": 0.0,
-                "realized_outcome": m["winning_outcome"],
+                "realized_outcome": win_out,
                 "pnl_usd": pnl_usd,
                 "latency_cost_usd": 0.0,
                 "git_commit": git_commit,
@@ -786,6 +907,7 @@ def run_registered_maker_trial(
     poly_deltas_by_slug: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
     max_trials_budget: int | None = None,
     trials_used: int = 0,
+    _prepared_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one registered R4 maker experiment, enforcing pre-registration and UNDERPOWERED gate."""
     registry.require_registered(hypothesis_id)
@@ -828,6 +950,7 @@ def run_registered_maker_trial(
         git_commit=git_commit,
         config_hash=cfg_hash,
         poly_deltas_by_slug=poly_deltas_by_slug,
+        _prepared_cache=_prepared_cache,
     )
 
     metrics = summarize_simulation(
@@ -886,9 +1009,9 @@ def run_r4_study(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     effective_end = freeze_ts_ns if end_ts_ns is None else int(end_ts_ns)
-    if freeze_ts_ns > DEFAULT_FREEZE_TS_NS:
+    if freeze_ts_ns > DEFAULT_FREEZE_TS_NS or effective_end > freeze_ts_ns:
         raise HoldoutAccessError(
-            f"Refused freeze_ts_ns={freeze_ts_ns} > DEFAULT_FREEZE_TS_NS ({DEFAULT_FREEZE_TS_NS}); "
+            f"Refused end_ts_ns={effective_end} > freeze_ts_ns={freeze_ts_ns} (DEFAULT_FREEZE_TS_NS={DEFAULT_FREEZE_TS_NS}); "
             "R4 enforces holdout_unlock=False on discovery data."
         )
 
@@ -902,12 +1025,14 @@ def run_r4_study(
             freeze_ts_ns=freeze_ts_ns,
         )
         fee_engine = TimeVersionedFeeEngine.from_sqlite(metadata_db)
-        # Strictly enforce holdout_unlock=False (default in load_study_bundle / load_metadata)
+        # Strictly enforce holdout_unlock=False; slice Binance trades only around decision lookback
+        bt_lo_off = decision_offset_from_end_s + 35.0
+        bt_hi_off = max(0.0, decision_offset_from_end_s - 5.0)
         bundle = load_study_bundle(
             reader,
             end_ts_ns=effective_end,
             caller="run_r4",
-            trade_intervals_offsets_s=((900.0, 0.0),),
+            trade_intervals_offsets_s=((bt_lo_off, bt_hi_off),),
         )
         meta = bundle["meta"]
         spot_rows = bundle["spot_rows"]
@@ -1006,6 +1131,16 @@ def run_r4_study(
             )
 
         risk_cfg = RiskConfig()
+        prepared_cache = _prepare_r4_replay_cache(
+            markets=included,
+            spot_rows=spot_rows,
+            poly_snaps_by_slug=poly_snaps_by_slug,
+            poly_trades_by_slug=poly_trades_by_slug,
+            binance_trades=bt_rows,
+            fee_engine=fee_engine,
+            decision_offset_from_end_s=decision_offset_from_end_s,
+            poly_deltas_by_slug=poly_deltas_by_slug,
+        )
         results: dict[str, dict[str, Any]] = {}
         rebate_sensitivity: dict[str, dict[str, Any]] = {}
         max_n_eff = 0
@@ -1036,6 +1171,7 @@ def run_r4_study(
                     poly_deltas_by_slug=poly_deltas_by_slug,
                     max_trials_budget=max_trials,
                     trials_used=trials_used,
+                    _prepared_cache=prepared_cache,
                 )
                 trials_used += 1
                 base_m = base_out["metrics"]
@@ -1063,6 +1199,7 @@ def run_r4_study(
                     poly_deltas_by_slug=poly_deltas_by_slug,
                     max_trials_budget=max_trials,
                     trials_used=trials_used,
+                    _prepared_cache=prepared_cache,
                 )
                 trials_used += 1
                 reb_m = reb_out["metrics"]
@@ -1090,7 +1227,7 @@ def run_r4_study(
                     ),
                 }
 
-        n_req_2pp = 4900
+        n_req_2pp = required_sample_size_binary(0.02)
         is_underpowered = max_n_eff < n_req_2pp
         power_label = POWER_LABEL_UNDERPOWERED if is_underpowered else POWER_LABEL_POWERED
 

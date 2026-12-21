@@ -900,3 +900,356 @@ async def test_r4_missing_deltas_fallback_prereg_and_holdout(tmp_path: Path) -> 
     assert summary["results"]["R4-TOB"]["optimistic"]["n_filled"] >= 1
     assert summary["results"]["R4-TOB"]["base"]["n_filled"] >= 1
     assert summary["results"]["R4-TOB"]["pessimistic"]["n_filled"] == 0
+
+
+@pytest.mark.asyncio
+async def test_r1_empty_unsorted_no_leakage_and_study_e2e(tmp_path: Path) -> None:
+    """Verify R1 handles empty markets/trades, sorts chronologically before CV, and runs e2e."""
+    from plopp.research.run_r1 import (
+        _build_feature_table,
+        run_purged_glm_oos,
+        run_r1_study,
+    )
+
+    fe = TimeVersionedFeeEngine([])
+    assert (
+        _build_feature_table(
+            markets=[],
+            spot_rows=[],
+            poly_snaps_by_slug={},
+            poly_trades_by_slug={},
+            binance_trades=[],
+            fee_engine=fe,
+        )
+        == []
+    )
+
+    reg = ExperimentRegistry(tmp_path / "r1_empty.sqlite")
+    reg.register_hypothesis(hypothesis_id="R1-1", title="T", module="R1", description="d", is_primary=True)
+    out_empty = run_purged_glm_oos(
+        hypothesis_id="R1-1",
+        feature_cols=["logit_mkt", "logit_phi_twap"],
+        feat_rows=[],
+        markets_by_slug={},
+        registry=reg,
+        spot_rows=[],
+        poly_snaps_by_slug={},
+        poly_deltas_by_slug={},
+        poly_trades_by_slug={},
+        binance_trades=[],
+        fee_engine=fe,
+        risk_config=RiskConfig(),
+        sim_config=SimulationConfig(),
+        n_markets_total=0,
+        n_markets_excluded=0,
+        data_window_hash="empty",
+    )
+    assert out_empty["metrics"]["n_trades"] == 0
+    reg.close()
+
+    # Unsorted markets -> chronological ordering avoids CV future-in-train interleaving
+    meta_db, raw_dir, cache_dir, out_dir, freeze_ts = await _build_synthetic_dataset(tmp_path / "ds")
+    with pytest.raises(HoldoutAccessError):
+        run_r1_study(
+            metadata_db=meta_db,
+            raw_dir=raw_dir,
+            cache_dir=cache_dir,
+            out_dir=out_dir,
+            freeze_ts_ns=DEFAULT_FREEZE_TS_NS + 1,
+        )
+
+    r1_summary = run_r1_study(
+        metadata_db=meta_db,
+        raw_dir=raw_dir,
+        cache_dir=cache_dir,
+        out_dir=out_dir,
+        freeze_ts_ns=freeze_ts,
+    )
+    assert (out_dir / "r1_summary.json").is_file()
+    assert r1_summary["n_markets_total"] == 5
+    assert r1_summary["n_markets_included"] == 4
+    assert "R1-0" in r1_summary["results"]
+
+
+def test_r2_r3_only_up_quotes_one_sided_deltas_and_exclusion_breakdown() -> None:
+    """Verify R2/R3 handle Up-only quotes, one-sided books, deltas, and data_invalid vs untradable counts."""
+    from plopp.research.pit_reader import PointInTimeReader
+    from plopp.research.run_r2 import (
+        _classify_exclusion_report,
+        evaluate_hazard_and_cost_at_horizon,
+        run_signal_triggered_replay,
+    )
+    from plopp.research.run_r3 import _extract_market_probs
+
+    fe = TimeVersionedFeeEngine([])
+    w_start = 1_700_000_000_000_000_000
+    w_end = w_start + 900 * 1_000_000_000
+    dec_ts = w_end - 300 * 1_000_000_000
+
+    markets = [
+        {
+            "slug": "valid-two-sided",
+            "condition_id": "c1",
+            "start_ts_ns": w_start,
+            "end_ts_ns": w_end,
+            "price_to_beat": 90000.0,
+            "winning_outcome": "Up",
+            "tick_size": 0.01,
+            "min_order_size": 5.0,
+        },
+        {
+            "slug": "only-up-quotes",
+            "condition_id": "c2",
+            "start_ts_ns": w_start,
+            "end_ts_ns": w_end,
+            "price_to_beat": 90000.0,
+            "winning_outcome": "Down",
+            "tick_size": 0.01,
+            "min_order_size": 5.0,
+        },
+        {
+            "slug": "delta-one-sided",
+            "condition_id": "c3",
+            "start_ts_ns": w_start,
+            "end_ts_ns": w_end,
+            "price_to_beat": 90000.0,
+            "winning_outcome": "Up",
+            "tick_size": 0.01,
+            "min_order_size": 5.0,
+        },
+        {
+            "slug": "bad-gap-invalid",
+            "condition_id": "c4",
+            "start_ts_ns": w_start + 2_000_000_000_000,
+            "end_ts_ns": w_end + 2_000_000_000_000,
+            "price_to_beat": 90000.0,
+            "winning_outcome": "Up",
+            "tick_size": 0.01,
+            "min_order_size": 5.0,
+        },
+    ]
+    spot_rows = [
+        {"recv_ts_ns": dec_ts - 10_000_000_000, "mid_price": 90000.0},
+        {"recv_ts_ns": dec_ts - 1_000_000_000, "mid_price": 90200.0},
+        {"recv_ts_ns": dec_ts + 2_000_000_000_000 - 1_000_000_000, "mid_price": 90200.0},
+    ]
+    snaps = {
+        "valid-two-sided": {
+            "Up": [{"recv_ts_ns": dec_ts - 1_000_000_000, "best_bid": 0.60, "best_ask": 0.62, "bids": [{"price": 0.60, "size": 200.0}], "asks": [{"price": 0.62, "size": 200.0}]}],
+            "Down": [{"recv_ts_ns": dec_ts - 1_000_000_000, "best_bid": 0.38, "best_ask": 0.40, "bids": [{"price": 0.38, "size": 200.0}], "asks": [{"price": 0.40, "size": 200.0}]}],
+        },
+        "only-up-quotes": {
+            "Up": [{"recv_ts_ns": dec_ts - 1_000_000_000, "best_bid": 0.48, "best_ask": 0.50, "bids": [{"price": 0.48, "size": 200.0}], "asks": [{"price": 0.50, "size": 200.0}]}],
+            "Down": [],
+        },
+        "delta-one-sided": {
+            "Up": [{"recv_ts_ns": dec_ts - 2_000_000_000, "best_bid": 0.52, "best_ask": 0.54, "bids": [{"price": 0.52, "size": 100.0}], "asks": [{"price": 0.54, "size": 100.0}]}],
+            "Down": [{"recv_ts_ns": dec_ts - 2_000_000_000, "best_bid": 0.46, "best_ask": 0.48, "bids": [{"price": 0.46, "size": 100.0}], "asks": [{"price": 0.48, "size": 100.0}]}],
+        },
+        "bad-gap-invalid": {
+            "Up": [{"recv_ts_ns": dec_ts + 2_000_000_000_000 - 1_000_000_000, "best_bid": 0.55, "best_ask": 0.57, "bids": [{"price": 0.55, "size": 100.0}], "asks": [{"price": 0.57, "size": 100.0}]}],
+            "Down": [{"recv_ts_ns": dec_ts + 2_000_000_000_000 - 1_000_000_000, "best_bid": 0.43, "best_ask": 0.45, "bids": [{"price": 0.43, "size": 100.0}], "asks": [{"price": 0.45, "size": 100.0}]}],
+        },
+    }
+    # Delta clears ask side on delta-one-sided Down book before dec_ts
+    deltas = {
+        "delta-one-sided": {
+            "Down": [
+                {
+                    "recv_ts_ns": dec_ts - 500_000_000,
+                    "exchange_ts_ms": None,
+                    "side": "SELL",
+                    "price": 0.48,
+                    "size": 0.0,
+                }
+            ]
+        }
+    }
+
+    excl = PointInTimeReader.evaluate_exclusions(
+        markets=markets,
+        gaps=[{"recv_ts_ns": w_start + 2_000_000_000_000 + 10_000_000_000, "gap_duration_ms": 7000.0}],
+        clock_drifts=[],
+        books_by_slug={k: v["Up"] for k, v in snaps.items()},
+        down_books_by_slug={k: v["Down"] for k, v in snaps.items()},
+        decision_offset_from_end_s=300.0,
+    )
+    n_data_invalid, n_untradable_excl = _classify_exclusion_report(excl)
+    assert n_data_invalid == 1  # bad-gap-invalid
+    assert n_untradable_excl == 1  # only-up-quotes
+
+    r2_h = evaluate_hazard_and_cost_at_horizon(
+        markets=excl.included_markets,
+        spot_rows=spot_rows,
+        poly_snaps_by_slug=snaps,
+        fee_engine=fe,
+        horizon_s=300.0,
+        poly_deltas_by_slug=deltas,
+    )
+    assert r2_h["n_valid"] == 1
+    assert r2_h["n_untradable_one_sided"] == 1
+    assert r2_h["untradable_breakdown"]["one_sided_or_crossed"] == 1
+
+    r3_h = evaluate_calibration_and_flb_at_horizon(
+        markets=markets[:3],
+        poly_snaps_by_slug=snaps,
+        fee_engine=fe,
+        horizon_s=300.0,
+        poly_deltas_by_slug=deltas,
+    )
+    assert r3_h["n_valid"] == 1
+    assert r3_h["n_untradable_one_sided"] == 2
+    assert r3_h["untradable_breakdown"]["only_up_quotes"] == 1
+    assert r3_h["untradable_breakdown"]["one_sided_or_crossed"] == 1
+
+    m_probs = _extract_market_probs(
+        markets=markets[:3],
+        spot_rows=spot_rows,
+        poly_snaps_by_slug=snaps,
+        poly_deltas_by_slug=deltas,
+        horizon_s=300.0,
+    )
+    assert list(m_probs.keys()) == ["valid-two-sided"]
+
+    # Incremental delta reconstructor inside run_signal_triggered_replay must match delta book state
+    trig = run_signal_triggered_replay(
+        markets=[markets[2]],
+        spot_rows=spot_rows,
+        poly_snaps_by_slug=snaps,
+        poly_deltas_by_slug=deltas,
+        poly_trades_by_slug={},
+        binance_trades=[],
+        fee_engine=fe,
+        risk_config=RiskConfig(),
+        latency_ms=50.0,
+        scan_step_s=15.0,
+        start_horizon_s=315.0,
+        stop_horizon_s=300.0,
+    )
+    assert trig["decisions"][0]["decision"] == "SKIP"
+
+
+def test_r4_markout_stops_before_expiry_stale_spot_gap_and_midwindow_bid_change() -> None:
+    """Verify R4 markouts never leak stale pre-fill mid, stale spot gaps cancel, and duplicate slugs are ignored."""
+    from plopp.research.run_r4 import _mark_price_asof, find_adverse_spot_cancel_ts_ns
+
+    fe = TimeVersionedFeeEngine([])
+    w_start = 1_700_000_000_000_000_000
+    w_end = w_start + 900 * 1_000_000_000
+    dec_ts = w_end - 300 * 1_000_000_000
+    fill_ts = dec_ts + 2_000_000_000
+
+    # 1. Pre-fill book mid is 0.55, fill-time trade dumps at 0.45, then ALL trades & snapshots stop before expiry
+    snaps = [
+        {
+            "recv_ts_ns": dec_ts - 1_000_000_000,
+            "bids": [{"price": 0.50, "size": 50.0}],
+            "asks": [{"price": 0.60, "size": 50.0}],
+        }
+    ]
+    trades = [{"recv_ts_ns": fill_ts, "outcome": "Up", "price": 0.45, "size": 200.0}]
+    mark_30s = _mark_price_asof(
+        snaps=snaps,
+        snap_ts=[int(s["recv_ts_ns"]) for s in snaps],
+        deltas=[],
+        delta_ts=[],
+        trades=trades,
+        trade_ts=[int(t["recv_ts_ns"]) for t in trades],
+        fill_ts_ns=fill_ts,
+        target_ts_ns=min(w_end, fill_ts + 30_000_000_000),
+        fallback_price=0.50,
+    )
+    # Must NOT return stale pre-fill mid 0.55; returns fill-time print 0.45 -> negative markout -0.05!
+    assert mark_30s == pytest.approx(0.45, abs=1e-9)
+
+    # 2. Stale timestamp gap in spot_rows cancels deterministically when max_spot_gap_s is enforced
+    spot_rows = [
+        {"recv_ts_ns": dec_ts - 1_000_000_000, "mid_price": 90000.0},
+        {"recv_ts_ns": dec_ts + 5_000_000_000, "mid_price": None},
+        {"recv_ts_ns": dec_ts + 25_000_000_000, "mid_price": 90005.0},
+    ]
+    cancel_ts = find_adverse_spot_cancel_ts_ns(
+        spot_rows=spot_rows,
+        spot_ts=[int(r["recv_ts_ns"]) for r in spot_rows],
+        outcome="Up",
+        side="BUY",
+        spot_entry_price=90000.0,
+        decision_ts_ns=dec_ts,
+        exec_ts_ns=dec_ts + 50_000_000,
+        expiry_ts_ns=w_end,
+        jump_bps=10.0,
+        spot_entry_ts_ns=dec_ts - 1_000_000_000,
+        max_spot_gap_s=10.0,
+    )
+    assert cancel_ts == (dec_ts - 1_000_000_000) + 10_000_000_000
+
+    # 3. Duplicate market_slug entries must not submit duplicate maker quotes; mid-window best_bid drop gives 0 depth ahead
+    markets_dup = [
+        {
+            "slug": "dup-mkt",
+            "condition_id": "c1",
+            "start_ts_ns": w_start,
+            "end_ts_ns": w_end,
+            "price_to_beat": 90000.0,
+            "winning_outcome": "Up",
+            "tick_size": 0.01,
+            "min_order_size": 5.0,
+        },
+        {
+            "slug": "dup-mkt",
+            "condition_id": "c1",
+            "start_ts_ns": w_start,
+            "end_ts_ns": w_end,
+            "price_to_beat": 90000.0,
+            "winning_outcome": "Up",
+            "tick_size": 0.01,
+            "min_order_size": 5.0,
+        },
+    ]
+    poly_snaps = {
+        "dup-mkt": {
+            "Up": [
+                {
+                    "recv_ts_ns": dec_ts - 500_000_000,
+                    "bids": [{"price": 0.48, "size": 100.0}],
+                    "asks": [{"price": 0.52, "size": 100.0}],
+                },
+                {
+                    "recv_ts_ns": dec_ts + 20_000_000,
+                    "bids": [{"price": 0.46, "size": 100.0}],
+                    "asks": [{"price": 0.50, "size": 100.0}],
+                },
+            ],
+            "Down": [
+                {
+                    "recv_ts_ns": dec_ts - 500_000_000,
+                    "bids": [{"price": 0.48, "size": 100.0}],
+                    "asks": [{"price": 0.52, "size": 100.0}],
+                }
+            ],
+        }
+    }
+    poly_trades = {
+        "dup-mkt": [
+            {"recv_ts_ns": dec_ts + 1_000_000_000, "outcome": "Up", "price": 0.48, "size": 30.0}
+        ]
+    }
+    rep = run_maker_replay(
+        strategy=PassiveMakerStrategy(name="R4-TOB", quote_offset_ticks=0, requested_usd=24.0),
+        markets=markets_dup,
+        spot_rows=[
+            {"recv_ts_ns": dec_ts - 10_000_000_000, "mid_price": 90000.0},
+            {"recv_ts_ns": dec_ts - 1_000_000_000, "mid_price": 90200.0},
+        ],
+        poly_snaps_by_slug=poly_snaps,
+        poly_trades_by_slug=poly_trades,
+        binance_trades=[],
+        fee_engine=fe,
+        risk_config=RiskConfig(),
+        queue_mode="base",
+        latency_ms=50.0,
+    )
+    assert rep["maker_metrics"]["n_quotes_submitted"] == 1
+    assert rep["maker_metrics"]["n_filled"] == 1
+    assert rep["decisions"][0]["resolution_markout_pp"] == pytest.approx(1.0 - 0.48, abs=1e-5)
+
