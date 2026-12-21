@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import bisect
 import datetime as dt
+import json
+import math
 import os
 import re
 import time
@@ -19,6 +21,7 @@ import psutil
 import structlog
 
 from plopp.config import AlertsConfig, AppConfig
+from plopp.telemetry.logging import redact_sensitive_text
 
 if TYPE_CHECKING:
     from plopp.storage.metadata_db import MetadataDB
@@ -29,6 +32,10 @@ DAILY_SUMMARY_TIMEZONE = "Europe/Stockholm"
 DAILY_SUMMARY_HOUR = 8
 DAILY_SUMMARY_MINUTE = 0
 DAILY_SUMMARY_WINDOW_MINUTES = 30
+TELEGRAM_MAX_MESSAGE_LEN = 4096
+DISCORD_MAX_MESSAGE_LEN = 2000
+_DISCORD_SAFE_LIMIT = 1900
+_TRUNCATED_SUFFIX = "\n... [truncated]"
 
 _UNIX_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 _NO_FRAMES_RE = re.compile(r"no frames for ([0-9]+(?:\.[0-9]+)?)s")
@@ -102,8 +109,12 @@ class DiskStatus:
 
 
 def check_disk_usage(path: Path) -> DiskStatus:
-    """Return filesystem usage for the directory containing data."""
-    target = path if path.exists() else path.parent
+    """Return filesystem usage for the deepest existing ancestor of the data path."""
+    target = Path(".")
+    for candidate in (path, *path.parents):
+        if candidate.exists():
+            target = candidate.parent if candidate.is_file() else candidate
+            break
     if not target.exists():
         target = Path(".")
     usage = psutil.disk_usage(str(target))
@@ -196,12 +207,40 @@ class DailySummaryScheduler:
         target_minute: int = DAILY_SUMMARY_MINUTE,
         window_minutes: int = DAILY_SUMMARY_WINDOW_MINUTES,
         last_sent_local_date: dt.date | None = None,
+        state_path: Path | None = None,
     ) -> None:
         self._tz = tz or get_stockholm_tz()
         self._target_hour = target_hour
         self._target_minute = target_minute
         self._window_minutes = window_minutes
+        self._state_path = state_path
         self._last_sent_local_date = last_sent_local_date
+        if self._last_sent_local_date is None and self._state_path is not None:
+            self._last_sent_local_date = self._load_persisted_date(self._state_path)
+
+    @staticmethod
+    def _load_persisted_date(state_path: Path) -> dt.date | None:
+        if not state_path.is_file():
+            return None
+        try:
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+            val = raw.get("last_sent_local_date") if isinstance(raw, dict) else None
+            return dt.date.fromisoformat(str(val)) if val else None
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            log.warning("daily_summary_state_load_failed", path=str(state_path), error=str(exc))
+            return None
+
+    def _persist_date(self, local_date: dt.date) -> None:
+        if self._state_path is None:
+            return
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self._state_path.with_name(f".{self._state_path.name}.tmp")
+            payload = json.dumps({"last_sent_local_date": local_date.isoformat()})
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, self._state_path)
+        except OSError as exc:
+            log.warning("daily_summary_state_save_failed", path=str(self._state_path), error=str(exc))
 
     @property
     def last_sent_local_date(self) -> dt.date | None:
@@ -223,6 +262,7 @@ class DailySummaryScheduler:
         """Record that local_date has been handled to enforce single-send-per-local-day."""
         if self._last_sent_local_date is None or local_date > self._last_sent_local_date:
             self._last_sent_local_date = local_date
+            self._persist_date(local_date)
 
 
 def _dt_to_epoch_ns(d: dt.datetime) -> int:
@@ -345,7 +385,10 @@ def compute_qc_summary(
             reasons.append("missing_strike_price")
 
         if w_start_ns is not None and w_end_ns is not None:
-            if any(w_start_ns <= int(g["recv_ts_ns"]) <= w_end_ns for g in severe_gaps):
+            if any(
+                g.get("recv_ts_ns") is not None and w_start_ns <= int(g["recv_ts_ns"]) <= w_end_ns
+                for g in severe_gaps
+            ):
                 reasons.append("feed_gap_gt_5s")
             if any(w_start_ns <= ts <= w_end_ns for ts in bad_drifts_ns):
                 reasons.append("clock_drift_gt_100ms")
@@ -438,34 +481,42 @@ def estimate_recent_growth_bytes_per_day(
     min_span_seconds: float = 60.0,
 ) -> float | None:
     """Estimate recent Parquet disk growth rate in bytes/day, or None if unavailable."""
-    if not raw_dir.exists():
+    if not raw_dir.exists() or not raw_dir.is_dir():
         return None
 
+    days = max(1, lookback_days)
     ref_now_s = now_s if now_s is not None else time.time()
     cutoff_date = (
-        dt.datetime.fromtimestamp(ref_now_s, tz=dt.UTC) - dt.timedelta(days=lookback_days)
+        dt.datetime.fromtimestamp(ref_now_s, tz=dt.UTC) - dt.timedelta(days=days)
     ).date()
-    cutoff_mtime = ref_now_s - (lookback_days * 86_400.0)
+    cutoff_mtime = ref_now_s - (days * 86_400.0)
 
     samples: list[tuple[float, int]] = []
 
     def _walk(cur: Path) -> None:
-        with os.scandir(cur) as it:
-            for entry in it:
-                if entry.is_dir(follow_symlinks=False):
-                    if entry.name.startswith("date="):
-                        part_str = entry.name.split("=", 1)[-1]
-                        try:
-                            if dt.date.fromisoformat(part_str) < cutoff_date:
-                                continue
-                        except ValueError:
-                            pass
-                    _walk(Path(entry.path))
-                elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".parquet"):
-                    st = entry.stat(follow_symlinks=False)
-                    mtime = float(st.st_mtime)
-                    if mtime >= cutoff_mtime:
-                        samples.append((mtime, int(st.st_size)))
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name.startswith("date="):
+                                part_str = entry.name.split("=", 1)[-1]
+                                try:
+                                    if dt.date.fromisoformat(part_str) < cutoff_date:
+                                        continue
+                                except ValueError:
+                                    pass
+                            _walk(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".parquet"):
+                            st = entry.stat(follow_symlinks=False)
+                            mtime = float(st.st_mtime)
+                            if mtime >= cutoff_mtime:
+                                samples.append((mtime, int(st.st_size)))
+                    except OSError:
+                        # Tolerate files/dirs removed concurrently by compaction
+                        continue
+        except OSError:
+            return
 
     _walk(raw_dir)
     if len(samples) < 2:
@@ -488,9 +539,16 @@ def estimate_disk_full_eta_days(
     free_bytes: int, growth_bytes_per_day: float | None
 ) -> float | None:
     """Compute estimated days until disk full from free bytes and daily growth rate."""
-    if growth_bytes_per_day is None or growth_bytes_per_day <= 0.0:
+    if (
+        growth_bytes_per_day is None
+        or not math.isfinite(growth_bytes_per_day)
+        or growth_bytes_per_day <= 0.0
+    ):
         return None
-    return round(max(0, free_bytes) / growth_bytes_per_day, 1)
+    eta = max(0, free_bytes) / growth_bytes_per_day
+    if not math.isfinite(eta):
+        return None
+    return round(eta, 1)
 
 
 @dataclass(slots=True, frozen=True)
@@ -551,10 +609,16 @@ def build_daily_summary_report(
     )
     eta_days = estimate_disk_full_eta_days(disk.free_bytes, disk_growth_bytes_per_day)
 
-    gaps_24h = sum(1 for g in gaps if cutoff_24h_ns <= int(g["recv_ts_ns"]) <= ref_now_ns)
+    gaps_24h = sum(
+        1
+        for g in gaps
+        if g.get("recv_ts_ns") is not None and cutoff_24h_ns <= int(g["recv_ts_ns"]) <= ref_now_ns
+    )
     severe_gaps = _extract_severe_gaps(gaps)
     outages_24h = sum(
-        1 for g in severe_gaps if cutoff_24h_ns <= int(g["recv_ts_ns"]) <= ref_now_ns
+        1
+        for g in severe_gaps
+        if g.get("recv_ts_ns") is not None and cutoff_24h_ns <= int(g["recv_ts_ns"]) <= ref_now_ns
     )
     tz_abbrev = local_dt.tzname() or "CET"
 
@@ -627,6 +691,17 @@ def format_daily_summary(report: DailySummaryReport) -> str:
     return "\n".join(lines)
 
 
+def truncate_alert_text(text: str, max_len: int) -> str:
+    """Truncate alert payloads safely within platform limits without altering shorter text."""
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    if max_len <= len(_TRUNCATED_SUFFIX):
+        return text[:max_len]
+    return text[: max_len - len(_TRUNCATED_SUFFIX)] + _TRUNCATED_SUFFIX
+
+
 class AlertManager:
     """Rate-limited Telegram & Discord alert sender."""
 
@@ -647,6 +722,9 @@ class AlertManager:
         last = self._last_sent.get(key)
         if not bypass_cooldown and last is not None and (now - last) < self._cfg.cooldown_seconds:
             return False
+        if len(self._last_sent) >= 5000 and key not in self._last_sent:
+            oldest_key = min(self._last_sent, key=self._last_sent.__getitem__)
+            self._last_sent.pop(oldest_key, None)
         self._last_sent[key] = now
         return True
 
@@ -656,6 +734,53 @@ class AlertManager:
         """Count non-digest alerts triggered within [since_ts_ns, now_ts_ns]."""
         upper = now_ts_ns if now_ts_ns is not None else time.time_ns()
         return sum(1 for ts_ns, _, _ in self._triggered_events if since_ts_ns <= ts_ns <= upper)
+
+    async def _post_with_retry(
+        self,
+        *,
+        channel: str,
+        url: str,
+        payload: dict[str, Any],
+        max_attempts: int = 2,
+    ) -> bool:
+        if self._session is None or self._session.closed:
+            return False
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                async with self._session.post(
+                    url,
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(total=8.0),
+                ) as resp:
+                    if resp.status < 300:
+                        return True
+                    retryable = resp.status == 429 or resp.status >= 500
+                    if retryable and attempt < max_attempts:
+                        delay = 0.15
+                        if resp.status == 429:
+                            ra = resp.headers.get("Retry-After")
+                            if ra is not None:
+                                try:
+                                    delay = min(1.5, max(0.05, float(ra)))
+                                except ValueError:
+                                    pass
+                        await asyncio.sleep(delay)
+                        continue
+                    log.error(f"{channel}_alert_failed", status=resp.status)
+                    return False
+            except (aiohttp.ClientError, OSError, TimeoutError) as exc:
+                safe_err = redact_sensitive_text(str(exc))
+                if self._cfg.telegram_bot_token:
+                    safe_err = safe_err.replace(self._cfg.telegram_bot_token, "[REDACTED]")
+                if self._cfg.discord_webhook_url:
+                    safe_err = safe_err.replace(self._cfg.discord_webhook_url, "[REDACTED]")
+                if attempt < max_attempts:
+                    await asyncio.sleep(0.15)
+                    continue
+                log.error(f"{channel}_alert_error", error=safe_err)
+                return False
+        return False
 
     async def send(
         self,
@@ -681,42 +806,38 @@ class AlertManager:
         else:
             log.warning("alert_triggered", alert_key=key, severity=severity, title=title, body=body)
 
-        if not self.enabled or self._session is None:
+        if not self.enabled or self._session is None or self._session.closed:
             return False
 
         text = f"[{severity}] Plopp: {title}\n{body}"
-        sent_any = False
+        deliveries: list[Any] = []
 
         if self._cfg.telegram_bot_token and self._cfg.telegram_chat_id:
             url = f"https://api.telegram.org/bot{self._cfg.telegram_bot_token}/sendMessage"
-            try:
-                async with self._session.post(
-                    url,
-                    json={"chat_id": self._cfg.telegram_chat_id, "text": text},
-                    timeout=aiohttp.ClientTimeout(total=8.0),
-                ) as resp:
-                    if resp.status < 300:
-                        sent_any = True
-                    else:
-                        log.error("telegram_alert_failed", status=resp.status)
-            except (aiohttp.ClientError, OSError, TimeoutError) as exc:
-                log.error("telegram_alert_error", error=str(exc))
+            tg_payload = {
+                "chat_id": self._cfg.telegram_chat_id,
+                "text": truncate_alert_text(text, TELEGRAM_MAX_MESSAGE_LEN),
+            }
+            deliveries.append(
+                self._post_with_retry(channel="telegram", url=url, payload=tg_payload)
+            )
 
         if self._cfg.discord_webhook_url:
-            try:
-                async with self._session.post(
-                    self._cfg.discord_webhook_url,
-                    json={"content": text[:1900]},
-                    timeout=aiohttp.ClientTimeout(total=8.0),
-                ) as resp:
-                    if resp.status < 300:
-                        sent_any = True
-                    else:
-                        log.error("discord_alert_failed", status=resp.status)
-            except (aiohttp.ClientError, OSError, TimeoutError) as exc:
-                log.error("discord_alert_error", error=str(exc))
+            dc_payload = {
+                "content": truncate_alert_text(text, _DISCORD_SAFE_LIMIT),
+            }
+            deliveries.append(
+                self._post_with_retry(
+                    channel="discord",
+                    url=self._cfg.discord_webhook_url,
+                    payload=dc_payload,
+                )
+            )
 
-        return sent_any
+        if not deliveries:
+            return False
+        results = await asyncio.gather(*deliveries)
+        return any(results)
 
 
 async def dispatch_daily_summary_if_due(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import math
 import threading
 from pathlib import Path
 from typing import Annotated
@@ -11,14 +12,14 @@ from typing import Annotated
 import typer
 from aiohttp import web
 
-from plopp.config import load_config
+from plopp.config import AppConfig, load_config
 from plopp.dashboard.demo import DemoDataGenerator
 from plopp.dashboard.quality import (
     collect_quality_metrics,
     create_dashboard_app,
     print_quality_report,
 )
-from plopp.recorder import RecorderOrchestrator
+from plopp.recorder import RecorderAlreadyRunningError, RecorderOrchestrator
 from plopp.replay.replayer import MarketDataReplayer
 from plopp.storage.backup import (
     create_backup,
@@ -41,6 +42,35 @@ app = typer.Typer(
 )
 
 
+def _load_cfg_or_exit(config: Path | None) -> AppConfig:
+    try:
+        return load_config(config)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        typer.echo(f"Configuration error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+
+def _validate_positive_finite(value: float, option_name: str) -> None:
+    if not math.isfinite(value) or value <= 0.0:
+        raise typer.BadParameter(f"{option_name} must be finite and > 0 (got {value!r}).")
+
+
+def _validate_non_negative_finite(value: float, option_name: str) -> None:
+    if not math.isfinite(value) or value < 0.0:
+        raise typer.BadParameter(f"{option_name} must be finite and >= 0 (got {value!r}).")
+
+
+def _validate_iso_date(date_str: str | None) -> str | None:
+    if date_str is None:
+        return None
+    cleaned = date_str.strip()
+    try:
+        dt.date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise typer.BadParameter(f"--date must be YYYY-MM-DD (got {date_str!r}).") from exc
+    return cleaned
+
+
 @app.command()
 def record(
     config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to YAML config file.")] = None,
@@ -54,14 +84,22 @@ def record(
     ] = False,
 ) -> None:
     """Start the Milestone 1 read-only market data recorder."""
-    cfg = load_config(config)
+    if duration is not None:
+        _validate_positive_finite(duration, "--duration")
+    cfg = _load_cfg_or_exit(config)
     configure_logging(cfg.log_level, cfg.log_format)
     orch = RecorderOrchestrator(
         cfg,
         duration_seconds=duration,
         enable_dashboard=not no_dashboard,
     )
-    asyncio.run(orch.run())
+    try:
+        asyncio.run(orch.run())
+    except RecorderAlreadyRunningError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except KeyboardInterrupt:
+        pass
 
 
 @app.command("quality-report")
@@ -69,7 +107,7 @@ def quality_report(
     config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to YAML config file.")] = None,
 ) -> None:
     """Print a data-quality summary report from recorded SQLite & Parquet files."""
-    cfg = load_config(config)
+    cfg = _load_cfg_or_exit(config)
     print_quality_report(cfg)
 
 
@@ -90,7 +128,11 @@ def dashboard(
     ] = None,
 ) -> None:
     """Run the standalone read-only HTTP data-quality dashboard."""
-    cfg = load_config(config)
+    if port is not None and not (1 <= port <= 65535):
+        raise typer.BadParameter(f"--port must be between 1 and 65535 (got {port}).")
+    if host is not None and not host.strip():
+        raise typer.BadParameter("--host must not be empty.")
+    cfg = _load_cfg_or_exit(config)
     configure_logging(cfg.log_level, cfg.log_format)
     demo_gen = DemoDataGenerator(cfg) if demo else None
     if not demo:
@@ -100,8 +142,8 @@ def dashboard(
             daemon=True,
         ).start()
     dash_app = create_dashboard_app(cfg, demo_generator=demo_gen)
-    bind_host = host or cfg.telemetry.dashboard_host
-    bind_port = port or cfg.telemetry.dashboard_port
+    bind_host = host.strip() if host is not None else cfg.telemetry.dashboard_host
+    bind_port = port if port is not None else cfg.telemetry.dashboard_port
     web.run_app(dash_app, host=bind_host, port=bind_port)
 
 
@@ -122,8 +164,12 @@ def replay(
     ] = 25,
 ) -> None:
     """Stream recorded Parquet events back in original chronological order."""
-    cfg = load_config(config)
-    replayer = MarketDataReplayer(cfg.raw_data_dir, date_filter=date)
+    norm_date = _validate_iso_date(date)
+    _validate_non_negative_finite(speed, "--speed")
+    if limit < 0:
+        raise typer.BadParameter(f"--limit must be >= 0 (got {limit}).")
+    cfg = _load_cfg_or_exit(config)
+    replayer = MarketDataReplayer(cfg.raw_data_dir, date_filter=norm_date)
 
     async def _run() -> None:
         count = 0
@@ -179,7 +225,10 @@ def backup(
     ] = 14,
 ) -> None:
     """Create a compressed .tar.gz backup of closed UTC partitions and SQLite metadata."""
-    cfg = load_config(config)
+    norm_date = _validate_iso_date(date)
+    if keep_last < 0:
+        raise typer.BadParameter(f"--keep-last must be >= 0 (got {keep_last}).")
+    cfg = _load_cfg_or_exit(config)
     configure_logging(cfg.log_level, cfg.log_format)
     exp_db = Path("research_out/experiments.sqlite")
     if daily or loop:
@@ -204,7 +253,7 @@ def backup(
         metadata_db_path=cfg.metadata_db_path,
         backup_dir=cfg.backup_dir,
         experiments_db_path=exp_db,
-        target_date=date,
+        target_date=norm_date,
         keep_last=keep_last,
     )
     typer.echo(f"Backup written to {archive}")
@@ -237,7 +286,7 @@ def restore_check(
     ] = True,
 ) -> None:
     """Safely extract a backup archive into a temporary directory and verify SQLite + Parquet integrity."""
-    cfg = load_config(config)
+    cfg = _load_cfg_or_exit(config)
     target_archive = archive
     if target_archive is None:
         search_dir = backups_dir if backups_dir is not None else cfg.backup_dir
@@ -319,7 +368,9 @@ def compact(
     ] = False,
 ) -> None:
     """Losslessly compact small Parquet files across closed UTC days and past intraday hours."""
-    cfg = load_config(config)
+    norm_date = _validate_iso_date(date)
+    _validate_positive_finite(interval, "--interval")
+    cfg = _load_cfg_or_exit(config)
     configure_logging(cfg.log_level, cfg.log_format)
     if watch:
         typer.echo(f"Starting compaction daemon every {interval:.0f}s (hourly={hourly}, Ctrl+C to stop)...")
@@ -338,21 +389,26 @@ def compact(
 
     day_res = compact_closed_partitions(
         cfg.raw_data_dir,
-        target_date=date,
+        target_date=norm_date,
         dry_run=dry_run,
         force=force,
     )
     _echo_compaction_results(day_res, "days")
 
+    hr_res: list[CompactionResult] = []
     if hourly:
         hr_res = compact_closed_hours(
             cfg.raw_data_dir,
-            target_date=date,
+            target_date=norm_date,
             dry_run=dry_run,
             force=force,
         )
         _echo_compaction_results(hr_res, "hours")
-    if not any(r.status in ("compacted", "dry_run") for r in day_res) and not hourly:
+
+    any_work = any(r.status in ("compacted", "dry_run") for r in day_res) or any(
+        r.status in ("compacted", "dry_run") for r in hr_res
+    )
+    if not any_work:
         typer.echo("Summary: 0 partitions needed compaction.")
 
 

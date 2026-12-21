@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic_settings import (
+    BaseSettings,
+    DotEnvSettingsSource,
+    EnvSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 _TIMEFRAME_SECONDS: dict[str, int] = {
     "5m": 300,
@@ -23,6 +30,44 @@ _TIMEFRAME_UNIT_SECONDS: dict[str, int] = {
     "d": 86400,
 }
 _TIMEFRAME_RE = re.compile(r"^(\d+)([mhd])$")
+_VALID_COMPRESSION = frozenset({"zstd", "snappy", "gzip", "brotli", "lz4", "none"})
+_VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "WARN", "ERROR", "CRITICAL"})
+_VALID_LOG_FORMATS = frozenset({"console", "json"})
+_NESTED_SECTIONS = frozenset({"polymarket", "binance", "storage", "telemetry", "alerts"})
+
+
+def _require_non_empty(value: str, field_name: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must not be empty")
+    return cleaned
+
+
+def _require_url_scheme(
+    value: str, schemes: tuple[str, ...], field_name: str, *, allow_empty: bool = False
+) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise ValueError(f"{field_name} must not be empty")
+    lower = cleaned.lower()
+    if not any(lower.startswith(s) for s in schemes):
+        allowed = ", ".join(schemes)
+        raise ValueError(f"{field_name} must start with one of ({allowed}), got {value!r}")
+    return cleaned
+
+
+def _require_finite_positive(value: float, field_name: str) -> float:
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{field_name} must be finite and > 0, got {value!r}")
+    return value
+
+
+def _require_finite_non_negative(value: float, field_name: str) -> float:
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"{field_name} must be finite and >= 0, got {value!r}")
+    return value
 
 
 def timeframe_to_seconds(timeframe: str) -> int:
@@ -47,19 +92,83 @@ class PolymarketConfig(BaseModel):
     clob_ws_url: str = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
     asset: str = "btc"
     timeframe: str = "15m"
-    interval_seconds: int = 900
-    timeframes: list[str] = Field(default_factory=lambda: ["15m"])
-    discovery_poll_seconds: float = 15.0
-    pre_subscribe_lead_seconds: float = 120.0
-    post_expiry_grace_seconds: float = 90.0
-    resolution_poll_seconds: float = 30.0
-    max_unresolved_poll_hours: float = 72.0
-    fee_snapshot_interval_seconds: float = 86400.0
-    ping_interval_seconds: float = 10.0
-    heartbeat_timeout_seconds: float = 25.0
-    data_stall_timeout_seconds: float = 60.0
-    book_resync_interval_seconds: float = 300.0
-    rest_timeout_seconds: float = 10.0
+    interval_seconds: int = Field(default=900, ge=1)
+    timeframes: list[str] = Field(default_factory=lambda: ["15m"], min_length=1)
+    discovery_poll_seconds: float = Field(default=15.0, gt=0.0)
+    pre_subscribe_lead_seconds: float = Field(default=120.0, ge=0.0)
+    post_expiry_grace_seconds: float = Field(default=90.0, ge=0.0)
+    resolution_poll_seconds: float = Field(default=30.0, ge=0.0)
+    max_unresolved_poll_hours: float = Field(default=72.0, gt=0.0)
+    fee_snapshot_interval_seconds: float = Field(default=86400.0, gt=0.0)
+    ping_interval_seconds: float = Field(default=10.0, gt=0.0)
+    heartbeat_timeout_seconds: float = Field(default=25.0, gt=0.0)
+    data_stall_timeout_seconds: float = Field(default=60.0, gt=0.0)
+    book_resync_interval_seconds: float = Field(default=300.0, gt=0.0)
+    rest_timeout_seconds: float = Field(default=10.0, gt=0.0)
+
+    @field_validator("gamma_base_url", "clob_base_url")
+    @classmethod
+    def _validate_http_urls(cls, v: str, info: Any) -> str:
+        return _require_url_scheme(v, ("http://", "https://"), info.field_name)
+
+    @field_validator("clob_ws_url")
+    @classmethod
+    def _validate_ws_url(cls, v: str) -> str:
+        return _require_url_scheme(v, ("ws://", "wss://"), "clob_ws_url")
+
+    @field_validator("asset")
+    @classmethod
+    def _validate_asset(cls, v: str) -> str:
+        return _require_non_empty(v, "asset").lower()
+
+    @field_validator("timeframe")
+    @classmethod
+    def _validate_timeframe(cls, v: str) -> str:
+        timeframe_to_seconds(v)
+        return v.strip().lower()
+
+    @field_validator("timeframes")
+    @classmethod
+    def _validate_timeframes(cls, v: list[str]) -> list[str]:
+        if not v:
+            raise ValueError("timeframes must contain at least one entry")
+        cleaned: list[str] = []
+        for tf in v:
+            timeframe_to_seconds(tf)
+            cleaned.append(tf.strip().lower())
+        return cleaned
+
+    @field_validator(
+        "discovery_poll_seconds",
+        "max_unresolved_poll_hours",
+        "fee_snapshot_interval_seconds",
+        "ping_interval_seconds",
+        "heartbeat_timeout_seconds",
+        "data_stall_timeout_seconds",
+        "book_resync_interval_seconds",
+        "rest_timeout_seconds",
+    )
+    @classmethod
+    def _validate_positive_floats(cls, v: float, info: Any) -> float:
+        return _require_finite_positive(v, info.field_name)
+
+    @field_validator(
+        "pre_subscribe_lead_seconds",
+        "post_expiry_grace_seconds",
+        "resolution_poll_seconds",
+    )
+    @classmethod
+    def _validate_non_negative_floats(cls, v: float, info: Any) -> float:
+        return _require_finite_non_negative(v, info.field_name)
+
+    @model_validator(mode="after")
+    def _validate_heartbeat_vs_ping(self) -> PolymarketConfig:
+        if self.heartbeat_timeout_seconds <= self.ping_interval_seconds:
+            raise ValueError(
+                "heartbeat_timeout_seconds "
+                f"({self.heartbeat_timeout_seconds}) must exceed ping_interval_seconds ({self.ping_interval_seconds})"
+            )
+        return self
 
 
 def effective_timeframes(cfg: PolymarketConfig) -> list[tuple[str, int]]:
@@ -82,56 +191,176 @@ class BinanceConfig(BaseModel):
     rest_base_url: str = "https://api.binance.com"
     ws_base_url: str = "wss://stream.binance.com:9443"
     symbol: str = "BTCUSDT"
-    depth_limit: int = 1000
-    top_n_levels: int = 20
-    snapshot_emit_interval_seconds: float = 5.0
-    heartbeat_timeout_seconds: float = 15.0
-    rest_timeout_seconds: float = 10.0
+    depth_limit: int = Field(default=1000, ge=1)
+    top_n_levels: int = Field(default=20, ge=1)
+    snapshot_emit_interval_seconds: float = Field(default=5.0, gt=0.0)
+    heartbeat_timeout_seconds: float = Field(default=15.0, gt=0.0)
+    rest_timeout_seconds: float = Field(default=10.0, gt=0.0)
+
+    @field_validator("rest_base_url")
+    @classmethod
+    def _validate_rest_url(cls, v: str) -> str:
+        return _require_url_scheme(v, ("http://", "https://"), "rest_base_url")
+
+    @field_validator("ws_base_url")
+    @classmethod
+    def _validate_ws_url(cls, v: str) -> str:
+        return _require_url_scheme(v, ("ws://", "wss://"), "ws_base_url")
+
+    @field_validator("symbol")
+    @classmethod
+    def _validate_symbol(cls, v: str) -> str:
+        return _require_non_empty(v, "symbol")
+
+    @field_validator(
+        "snapshot_emit_interval_seconds",
+        "heartbeat_timeout_seconds",
+        "rest_timeout_seconds",
+    )
+    @classmethod
+    def _validate_positive_floats(cls, v: float, info: Any) -> float:
+        return _require_finite_positive(v, info.field_name)
 
 
 class StorageConfig(BaseModel):
-    queue_maxsize: int = 20000
-    batch_size: int = 5000
-    flush_interval_seconds: float = 60.0
+    queue_maxsize: int = Field(default=20000, ge=1)
+    batch_size: int = Field(default=5000, ge=1)
+    flush_interval_seconds: float = Field(default=60.0, gt=0.0)
     compression: str = "zstd"
+
+    @field_validator("flush_interval_seconds")
+    @classmethod
+    def _validate_flush_interval(cls, v: float) -> float:
+        return _require_finite_positive(v, "flush_interval_seconds")
+
+    @field_validator("compression")
+    @classmethod
+    def _validate_compression(cls, v: str) -> str:
+        norm = _require_non_empty(v, "compression").lower()
+        if norm not in _VALID_COMPRESSION:
+            raise ValueError(f"Unsupported Parquet compression codec: {v!r}")
+        return norm
 
 
 class DashboardThresholds(BaseModel):
-    warn_uptime_pct: float = 99.0
-    error_uptime_pct: float = 95.0
-    warn_drift_ms: float = 50.0
-    error_drift_ms: float = 100.0
-    warn_gap_seconds: float = 5.0
-    warn_stale_seconds: float = 20.0
-    error_stale_seconds: float = 60.0
-    warn_disk_pct: float = 80.0
-    error_disk_pct: float = 90.0
-    target_days: int = 28
-    min_days: int = 21
-    holdout_ratio: float = 0.75
-    power_target_markets: int = 400
+    warn_uptime_pct: float = Field(default=99.0, ge=0.0, le=100.0)
+    error_uptime_pct: float = Field(default=95.0, ge=0.0, le=100.0)
+    warn_drift_ms: float = Field(default=50.0, gt=0.0)
+    error_drift_ms: float = Field(default=100.0, gt=0.0)
+    warn_gap_seconds: float = Field(default=5.0, gt=0.0)
+    warn_stale_seconds: float = Field(default=20.0, gt=0.0)
+    error_stale_seconds: float = Field(default=60.0, gt=0.0)
+    warn_disk_pct: float = Field(default=80.0, gt=0.0, le=100.0)
+    error_disk_pct: float = Field(default=90.0, gt=0.0, le=100.0)
+    target_days: int = Field(default=28, ge=1)
+    min_days: int = Field(default=21, ge=1)
+    holdout_ratio: float = Field(default=0.75, gt=0.0, lt=1.0)
+    power_target_markets: int = Field(default=400, ge=1)
+
+    @field_validator(
+        "warn_drift_ms",
+        "error_drift_ms",
+        "warn_gap_seconds",
+        "warn_stale_seconds",
+        "error_stale_seconds",
+        "warn_disk_pct",
+        "error_disk_pct",
+        "holdout_ratio",
+    )
+    @classmethod
+    def _validate_finite_pos(cls, v: float, info: Any) -> float:
+        return _require_finite_positive(v, info.field_name)
+
+    @field_validator("warn_uptime_pct", "error_uptime_pct")
+    @classmethod
+    def _validate_finite_non_neg(cls, v: float, info: Any) -> float:
+        return _require_finite_non_negative(v, info.field_name)
+
+    @model_validator(mode="after")
+    def _validate_threshold_ordering(self) -> DashboardThresholds:
+        if self.warn_uptime_pct < self.error_uptime_pct:
+            raise ValueError("warn_uptime_pct must be >= error_uptime_pct")
+        if self.error_drift_ms < self.warn_drift_ms:
+            raise ValueError("error_drift_ms must be >= warn_drift_ms")
+        if self.error_stale_seconds < self.warn_stale_seconds:
+            raise ValueError("error_stale_seconds must be >= warn_stale_seconds")
+        if self.error_disk_pct < self.warn_disk_pct:
+            raise ValueError("error_disk_pct must be >= warn_disk_pct")
+        if self.target_days < self.min_days:
+            raise ValueError("target_days must be >= min_days")
+        return self
 
 
 class TelemetryConfig(BaseModel):
-    clock_drift_poll_seconds: float = 60.0
-    clock_drift_warn_ms: float = 50.0
+    clock_drift_poll_seconds: float = Field(default=60.0, gt=0.0)
+    clock_drift_warn_ms: float = Field(default=50.0, gt=0.0)
     ntp_server: str = "pool.ntp.org"
-    latency_probe_interval_seconds: float = 300.0
-    disk_poll_seconds: float = 60.0
-    disk_warn_percent: float = 80.0
-    disk_crit_percent: float = 90.0
-    outage_alert_seconds: float = 30.0
+    latency_probe_interval_seconds: float = Field(default=300.0, gt=0.0)
+    disk_poll_seconds: float = Field(default=60.0, gt=0.0)
+    disk_warn_percent: float = Field(default=80.0, gt=0.0, le=100.0)
+    disk_crit_percent: float = Field(default=90.0, gt=0.0, le=100.0)
+    outage_alert_seconds: float = Field(default=30.0, gt=0.0)
     dashboard_host: str = "127.0.0.1"
-    dashboard_port: int = 8787
+    dashboard_port: int = Field(default=8787, ge=1, le=65535)
     dashboard_auth_token: str = ""
     dashboard_thresholds: DashboardThresholds = Field(default_factory=DashboardThresholds)
+
+    @field_validator("ntp_server", "dashboard_host")
+    @classmethod
+    def _validate_non_empty_strings(cls, v: str, info: Any) -> str:
+        return _require_non_empty(v, info.field_name)
+
+    @field_validator(
+        "clock_drift_poll_seconds",
+        "clock_drift_warn_ms",
+        "latency_probe_interval_seconds",
+        "disk_poll_seconds",
+        "disk_warn_percent",
+        "disk_crit_percent",
+        "outage_alert_seconds",
+    )
+    @classmethod
+    def _validate_positive_floats(cls, v: float, info: Any) -> float:
+        return _require_finite_positive(v, info.field_name)
+
+    @model_validator(mode="after")
+    def _validate_disk_thresholds(self) -> TelemetryConfig:
+        if self.disk_crit_percent < self.disk_warn_percent:
+            raise ValueError("disk_crit_percent must be >= disk_warn_percent")
+        return self
 
 
 class AlertsConfig(BaseModel):
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     discord_webhook_url: str = ""
-    cooldown_seconds: float = 300.0
+    cooldown_seconds: float = Field(default=300.0, ge=0.0)
+
+    @field_validator("telegram_bot_token", "telegram_chat_id")
+    @classmethod
+    def _strip_optional_strings(cls, v: str) -> str:
+        return v.strip()
+
+    @field_validator("discord_webhook_url")
+    @classmethod
+    def _validate_discord_url(cls, v: str) -> str:
+        return _require_url_scheme(
+            v, ("http://", "https://"), "discord_webhook_url", allow_empty=True
+        )
+
+    @field_validator("cooldown_seconds")
+    @classmethod
+    def _validate_cooldown(cls, v: float) -> float:
+        return _require_finite_non_negative(v, "cooldown_seconds")
+
+
+def _filter_blank_env_source(src: EnvSettingsSource) -> None:
+    """Drop empty or whitespace-only values so blank .env entries never fail parsing or clobber YAML."""
+    src.env_vars = {
+        k: v
+        for k, v in src.env_vars.items()
+        if v is not None and (not isinstance(v, str) or v.strip() != "")
+    }
 
 
 class AppConfig(BaseSettings):
@@ -159,6 +388,41 @@ class AppConfig(BaseSettings):
     telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
 
+    @field_validator("region")
+    @classmethod
+    def _validate_region(cls, v: str) -> str:
+        return _require_non_empty(v, "region")
+
+    @field_validator("log_level")
+    @classmethod
+    def _validate_log_level(cls, v: str) -> str:
+        norm = _require_non_empty(v, "log_level").upper()
+        if norm not in _VALID_LOG_LEVELS:
+            raise ValueError(f"Unsupported log_level: {v!r}")
+        return norm
+
+    @field_validator("log_format")
+    @classmethod
+    def _validate_log_format(cls, v: str) -> str:
+        norm = _require_non_empty(v, "log_format").lower()
+        if norm not in _VALID_LOG_FORMATS:
+            raise ValueError(f"Unsupported log_format: {v!r}")
+        return norm
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        for src in (env_settings, dotenv_settings):
+            if isinstance(src, EnvSettingsSource):
+                _filter_blank_env_source(src)
+        return init_settings, env_settings, dotenv_settings, file_secret_settings
+
     @property
     def raw_data_dir(self) -> Path:
         return self.data_dir / "raw"
@@ -181,9 +445,22 @@ def _strip_empty_overrides(data: dict[str, Any]) -> dict[str, Any]:
             sub = _strip_empty_overrides(v)
             if sub:
                 cleaned[k] = sub
-        elif v != "":
+        elif not (isinstance(v, str) and v.strip() == ""):
             cleaned[k] = v
     return cleaned
+
+
+def _normalize_yaml_data(data: dict[str, Any]) -> dict[str, Any]:
+    """Drop empty null nested section headings (e.g. `alerts:`) so defaults apply cleanly."""
+    normalized: dict[str, Any] = {}
+    for k, v in data.items():
+        if k in _NESTED_SECTIONS and v is None:
+            continue
+        if isinstance(v, dict):
+            normalized[k] = _normalize_yaml_data(v)
+        else:
+            normalized[k] = v
+    return normalized
 
 
 def load_config(config_path: str | Path | None = None) -> AppConfig:
@@ -195,12 +472,22 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
             loaded = yaml.safe_load(fh) or {}
             if not isinstance(loaded, dict):
                 raise TypeError(f"Config file {chosen} must parse to a mapping")
-            yaml_data = loaded
+            yaml_data = _normalize_yaml_data(loaded)
     elif config_path is not None:
         raise FileNotFoundError(f"Config file not found: {chosen}")
 
-    # Load env/.env overrides first, ignore empty strings so blank .env keys never clobber YAML.
-    env_cfg = AppConfig()
-    env_explicit = _strip_empty_overrides(env_cfg.model_dump(exclude_unset=True))
-    merged = _deep_merge(yaml_data, env_explicit)
+    # Extract raw .env and env overrides (ignoring blank/whitespace strings) BEFORE
+    # instantiating AppConfig so partial env overrides merge cleanly with YAML values.
+    dot_src = DotEnvSettingsSource(
+        AppConfig,
+        env_file=AppConfig.model_config.get("env_file"),
+        env_file_encoding=AppConfig.model_config.get("env_file_encoding"),
+    )
+    env_src = EnvSettingsSource(AppConfig)
+    _filter_blank_env_source(dot_src)
+    _filter_blank_env_source(env_src)
+
+    dot_explicit = _strip_empty_overrides(dot_src())
+    env_explicit = _strip_empty_overrides(env_src())
+    merged = _deep_merge(_deep_merge(yaml_data, dot_explicit), env_explicit)
     return AppConfig(**merged)

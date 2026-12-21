@@ -2,6 +2,7 @@ services:
   recorder:
     build: .
     container_name: plopp-recorder
+    init: true
     restart: unless-stopped
     stop_grace_period: 30s
     mem_limit: 512m
@@ -17,6 +18,12 @@ services:
       - ./data:/app/data
       - ./backups:/app/backups
       - ./config:/app/config:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import contextlib, sqlite3, sys, time; conn = sqlite3.connect('file:/app/data/metadata.sqlite?mode=ro', uri=True, timeout=2.0); contextlib.closing(conn).__enter__(); conn.execute('SELECT 1').fetchone(); run = conn.execute('SELECT started_ts_ns FROM recorder_runs WHERE stopped_ts_ns IS NULL ORDER BY started_ts_ns DESC LIMIT 1').fetchone(); hb = conn.execute('SELECT MAX(updated_ts_ns) FROM feed_heartbeats').fetchone() if run else None; latest = (hb[0] if hb and hb[0] is not None else run[0]) if run else None; sys.exit(1 if (latest is not None and (time.time_ns() - int(latest)) > 180_000_000_000) else 0)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     # Note for VPS deployment:
     # Ensure chrony/systemd-timesyncd is running on the host so container wall-clock
     # stays NTP-synced; clock_drift probes also fall back to SNTP UDP against pool.ntp.org.
@@ -29,6 +36,7 @@ services:
   dashboard:
     build: .
     container_name: plopp-dashboard
+    init: true
     restart: unless-stopped
     stop_grace_period: 15s
     mem_limit: 384m
@@ -64,6 +72,7 @@ services:
   compactor:
     build: .
     container_name: plopp-compactor
+    init: true
     restart: unless-stopped
     stop_grace_period: 30s
     mem_limit: 512m
@@ -77,6 +86,12 @@ services:
     volumes:
       - ./data:/app/data
       - ./config:/app/config:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "from pathlib import Path; assert Path('/app/data').is_dir()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     logging:
       driver: "json-file"
       options:
@@ -86,6 +101,7 @@ services:
   backup:
     build: .
     container_name: plopp-backup
+    init: true
     restart: unless-stopped
     stop_grace_period: 30s
     mem_limit: 512m
@@ -100,6 +116,12 @@ services:
       - ./data:/app/data
       - ./backups:/app/backups
       - ./config:/app/config:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "from pathlib import Path; assert Path('/app/data').is_dir() and Path('/app/backups').is_dir()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     logging:
       driver: "json-file"
       options:

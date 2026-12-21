@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import os
+import re
 import signal
 import sys
 import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import aiohttp
 import structlog
@@ -40,15 +41,68 @@ class RecorderAlreadyRunningError(RuntimeError):
     """Raised when a second recorder tries to lock an active data directory."""
 
 
+_WIN_LOCK_OFFSET = 4096
+_OWNER_PID_RE = re.compile(r"\bpid=(\d+)\b")
+_OWNER_RUN_RE = re.compile(r"\brun_id=([A-Za-z0-9_-]+)\b")
+
+
 class RecorderLock:
-    """Exclusive OS-level single-instance lock file preventing concurrent DB/Parquet writers."""
+    """Exclusive OS-level single-instance lock file preventing concurrent DB/Parquet writers.
+
+    Uses OS kernel locks (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows). If a prior
+    recorder crashes via `SIGKILL` (even with identical PID 1 inside Docker on restart), the
+    kernel automatically drops the lock on process death, so a leftover lock file never blocks
+    recovery and is cleanly overwritten with the new owner metadata.
+    """
 
     def __init__(self, lock_path: Path, run_id: str) -> None:
         self._path = lock_path
         self._run_id = run_id
         self._fd: int | None = None
 
+    @staticmethod
+    def parse_owner(owner_text: str) -> tuple[int | None, str | None]:
+        """Extract (pid, run_id) from lock file metadata text if present."""
+        pid_m = _OWNER_PID_RE.search(owner_text)
+        run_m = _OWNER_RUN_RE.search(owner_text)
+        pid = int(pid_m.group(1)) if pid_m else None
+        run_id = run_m.group(1) if run_m else None
+        return pid, run_id
+
+    @staticmethod
+    def is_pid_alive(pid: int) -> bool:
+        """Best-effort check whether a PID exists in the current OS process namespace."""
+        if pid <= 0:
+            return False
+        if sys.platform == "win32":
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            process_query_limited = 0x1000
+            handle = kernel32.OpenProcess(process_query_limited, False, pid)
+            if not handle:
+                # Access denied means process exists; invalid parameter means gone.
+                return ctypes.GetLastError() == 5  # type: ignore[attr-defined]
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259  # STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
     def acquire(self) -> None:
+        if self._fd is not None:
+            return
         self._path.parent.mkdir(parents=True, exist_ok=True)
         flags = os.O_RDWR | os.O_CREAT
         fd = os.open(str(self._path), flags, 0o600)
@@ -56,9 +110,9 @@ class RecorderLock:
             if sys.platform == "win32":
                 import msvcrt
 
-                if os.fstat(fd).st_size == 0:
-                    os.write(fd, b" ")
-                os.lseek(fd, 0, os.SEEK_SET)
+                # Lock at byte offset _WIN_LOCK_OFFSET so bytes 0..128 remain readable
+                # by contending processes to inspect owner metadata.
+                os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
@@ -71,7 +125,11 @@ class RecorderLock:
                 owner = os.read(fd, 128).decode(errors="replace").strip()
             except OSError:
                 owner = ""
-            os.close(fd)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             detail = f" ({owner})" if owner else ""
             raise RecorderAlreadyRunningError(
                 f"Another Plopp recorder is already running with lock {self._path}{detail}"
@@ -95,7 +153,7 @@ class RecorderLock:
             if sys.platform == "win32":
                 import msvcrt
 
-                os.lseek(fd, 0, os.SEEK_SET)
+                os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             else:
                 import fcntl
@@ -108,6 +166,13 @@ class RecorderLock:
                 os.close(fd)
             except OSError:
                 pass
+
+    def __enter__(self) -> Self:
+        self.acquire()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.release()
 
 
 class RecorderOrchestrator:
@@ -129,16 +194,46 @@ class RecorderOrchestrator:
     def request_stop(self) -> None:
         self._stop_event.set()
 
-    def _install_signal_handlers(self, loop: asyncio.AbstractEventLoop) -> None:
-        for sig in (signal.SIGINT, signal.SIGTERM):
+    def _install_signal_handlers(self, loop: asyncio.AbstractEventLoop) -> Callable[[], None]:
+        unix_sigs: list[signal.Signals] = []
+        saved_handlers: list[tuple[signal.Signals, Any]] = []
+        signals_to_bind: list[signal.Signals] = [signal.SIGINT, signal.SIGTERM]
+        sigbreak = getattr(signal, "SIGBREAK", None)
+        if sigbreak is not None:
+            signals_to_bind.append(sigbreak)
+
+        for sig in signals_to_bind:
             try:
                 loop.add_signal_handler(sig, self.request_stop)
-            except NotImplementedError:
-                # Windows event loops do not implement add_signal_handler
+                unix_sigs.append(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                # Windows ProactorEventLoop does not implement add_signal_handler
                 def _win_handler(_signum: int, _frame: Any) -> None:
-                    loop.call_soon_threadsafe(self.request_stop)
+                    if not loop.is_closed():
+                        loop.call_soon_threadsafe(self.request_stop)
 
-                signal.signal(sig, _win_handler)
+                try:
+                    prev = signal.getsignal(sig)
+                    signal.signal(sig, _win_handler)
+                    saved_handlers.append((sig, prev))
+                except (ValueError, OSError):
+                    # Signal handlers can only be registered from the main thread
+                    pass
+
+        def _restore() -> None:
+            for sig in unix_sigs:
+                try:
+                    if not loop.is_closed():
+                        loop.remove_signal_handler(sig)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    pass
+            for sig, prev in saved_handlers:
+                try:
+                    signal.signal(sig, prev)
+                except (ValueError, OSError):
+                    pass
+
+        return _restore
 
     async def _maybe_send_daily_summary(
         self,
@@ -177,7 +272,9 @@ class RecorderOrchestrator:
         last_drift = 0.0
         last_latency = 0.0
         last_disk = 0.0
-        summary_scheduler = daily_scheduler or DailySummaryScheduler()
+        summary_scheduler = daily_scheduler or DailySummaryScheduler(
+            state_path=self._cfg.metadata_db_path.with_name(".daily_summary_state.json")
+        )
         loop = asyncio.get_running_loop()
 
         while not self._stop_event.is_set():
@@ -186,125 +283,137 @@ class RecorderOrchestrator:
             # 1. Clock drift probe
             if (now_m - last_drift) >= self._cfg.telemetry.clock_drift_poll_seconds:
                 last_drift = now_m
-                sample = await probe_clock_drift(self._cfg.telemetry.ntp_server)
-                await db.insert_clock_drift(
-                    {
-                        "ts_ns": sample.ts_ns,
-                        "source": sample.source,
-                        "offset_ms": sample.offset_ms,
-                        "error": sample.error,
-                    }
-                )
-                if sample.offset_ms is not None:
-                    writer.enqueue_nowait(
-                        "system",
-                        "system_telemetry",
+                try:
+                    sample = await probe_clock_drift(self._cfg.telemetry.ntp_server)
+                    await db.insert_clock_drift(
                         {
-                            "recv_ts_ns": sample.ts_ns,
-                            "monotonic_ns": sample.monotonic_ns,
-                            "metric_type": "clock_drift_ms",
-                            "region": self._cfg.region,
-                            "target": sample.source,
-                            "value": sample.offset_ms,
-                            "unit": "ms",
-                            "details": sample.error,
-                        },
-                    )
-                    if abs(sample.offset_ms) > self._cfg.telemetry.clock_drift_warn_ms:
-                        await alerts.send(
-                            f"clock_drift:{sample.source}",
-                            "Clock drift threshold exceeded",
-                            f"offset={sample.offset_ms:.2f}ms source={sample.source}",
-                            severity="WARN",
-                        )
-
-            # 2. Endpoint RTT latency probes
-            if (now_m - last_latency) >= self._cfg.telemetry.latency_probe_interval_seconds:
-                last_latency = now_m
-                probes = await probe_endpoint_latencies(session, self._cfg)
-                for p in probes:
-                    await db.insert_latency_probe(
-                        {
-                            "ts_ns": p.ts_ns,
-                            "region": p.region,
-                            "target": p.target,
-                            "rtt_ms": p.rtt_ms,
-                            "status_code": p.status_code,
-                            "error": p.error,
+                            "ts_ns": sample.ts_ns,
+                            "source": sample.source,
+                            "offset_ms": sample.offset_ms,
+                            "error": sample.error,
                         }
                     )
-                    if p.rtt_ms is not None:
+                    if sample.offset_ms is not None:
                         writer.enqueue_nowait(
                             "system",
                             "system_telemetry",
                             {
-                                "recv_ts_ns": p.ts_ns,
-                                "monotonic_ns": p.monotonic_ns,
-                                "metric_type": "endpoint_rtt_ms",
-                                "region": p.region,
-                                "target": p.target,
-                                "value": p.rtt_ms,
+                                "recv_ts_ns": sample.ts_ns,
+                                "monotonic_ns": sample.monotonic_ns,
+                                "metric_type": "clock_drift_ms",
+                                "region": self._cfg.region,
+                                "target": sample.source,
+                                "value": sample.offset_ms,
                                 "unit": "ms",
-                                "details": f"status={p.status_code}",
+                                "details": sample.error,
                             },
                         )
+                        if abs(sample.offset_ms) > self._cfg.telemetry.clock_drift_warn_ms:
+                            await alerts.send(
+                                f"clock_drift:{sample.source}",
+                                "Clock drift threshold exceeded",
+                                f"offset={sample.offset_ms:.2f}ms source={sample.source}",
+                                severity="WARN",
+                            )
+                except Exception as exc:
+                    log.exception("telemetry_clock_drift_error", error=str(exc))
+
+            # 2. Endpoint RTT latency probes
+            if (now_m - last_latency) >= self._cfg.telemetry.latency_probe_interval_seconds:
+                last_latency = now_m
+                try:
+                    probes = await probe_endpoint_latencies(session, self._cfg)
+                    for p in probes:
+                        await db.insert_latency_probe(
+                            {
+                                "ts_ns": p.ts_ns,
+                                "region": p.region,
+                                "target": p.target,
+                                "rtt_ms": p.rtt_ms,
+                                "status_code": p.status_code,
+                                "error": p.error,
+                            }
+                        )
+                        if p.rtt_ms is not None:
+                            writer.enqueue_nowait(
+                                "system",
+                                "system_telemetry",
+                                {
+                                    "recv_ts_ns": p.ts_ns,
+                                    "monotonic_ns": p.monotonic_ns,
+                                    "metric_type": "endpoint_rtt_ms",
+                                    "region": p.region,
+                                    "target": p.target,
+                                    "value": p.rtt_ms,
+                                    "unit": "ms",
+                                    "details": f"status={p.status_code}",
+                                },
+                            )
+                except Exception as exc:
+                    log.exception("telemetry_latency_probe_error", error=str(exc))
 
             # 3. Disk usage monitor
             if (now_m - last_disk) >= self._cfg.telemetry.disk_poll_seconds:
                 last_disk = now_m
-                disk = check_disk_usage(self._cfg.data_dir)
-                ts_ns, mono_ns = now_ns()
-                writer.enqueue_nowait(
-                    "system",
-                    "system_telemetry",
-                    {
-                        "recv_ts_ns": ts_ns,
-                        "monotonic_ns": mono_ns,
-                        "metric_type": "disk_usage_pct",
-                        "region": self._cfg.region,
-                        "target": disk.path,
-                        "value": disk.used_percent,
-                        "unit": "percent",
-                        "details": f"free_gb={disk.free_bytes / (1024**3):.2f}",
-                    },
-                )
-                if disk.used_percent >= self._cfg.telemetry.disk_crit_percent:
-                    await alerts.send(
-                        f"disk_crit:{disk.path}",
-                        "Disk usage CRITICAL",
-                        f"{disk.used_percent:.1f}% used on {disk.path}",
-                        severity="CRIT",
+                try:
+                    disk = await asyncio.to_thread(check_disk_usage, self._cfg.data_dir)
+                    ts_ns, mono_ns = now_ns()
+                    writer.enqueue_nowait(
+                        "system",
+                        "system_telemetry",
+                        {
+                            "recv_ts_ns": ts_ns,
+                            "monotonic_ns": mono_ns,
+                            "metric_type": "disk_usage_pct",
+                            "region": self._cfg.region,
+                            "target": disk.path,
+                            "value": disk.used_percent,
+                            "unit": "percent",
+                            "details": f"free_gb={disk.free_bytes / (1024**3):.2f}",
+                        },
                     )
-                elif disk.used_percent >= self._cfg.telemetry.disk_warn_percent:
-                    await alerts.send(
-                        f"disk_warn:{disk.path}",
-                        "Disk usage warning",
-                        f"{disk.used_percent:.1f}% used on {disk.path}",
-                        severity="WARN",
-                    )
+                    if disk.used_percent >= self._cfg.telemetry.disk_crit_percent:
+                        await alerts.send(
+                            f"disk_crit:{disk.path}",
+                            "Disk usage CRITICAL",
+                            f"{disk.used_percent:.1f}% used on {disk.path}",
+                            severity="CRIT",
+                        )
+                    elif disk.used_percent >= self._cfg.telemetry.disk_warn_percent:
+                        await alerts.send(
+                            f"disk_warn:{disk.path}",
+                            "Disk usage warning",
+                            f"{disk.used_percent:.1f}% used on {disk.path}",
+                            severity="WARN",
+                        )
+                except Exception as exc:
+                    log.exception("telemetry_disk_probe_error", error=str(exc))
 
             # 4. Feed heartbeats + outage alerts
             ts_ns, _ = now_ns()
             for feed in feeds:
-                st = feed.stats
-                await db.upsert_feed_heartbeat(
-                    feed=st.feed,
-                    connected=st.connected,
-                    uptime_seconds=st.current_uptime_seconds(),
-                    total_messages=st.total_messages,
-                    gap_count=st.gap_count,
-                    last_msg_ts_ns=st.last_msg_ts_ns,
-                    last_exchange_ts_ms=st.last_exchange_ts_ms,
-                    updated_ts_ns=ts_ns,
-                )
-                outage_s = st.current_outage_seconds()
-                if outage_s > self._cfg.telemetry.outage_alert_seconds and st.connect_count > 0:
-                    await alerts.send(
-                        f"outage:{st.feed}",
-                        f"Feed outage: {st.feed}",
-                        f"Disconnected for {outage_s:.1f}s (gaps={st.gap_count})",
-                        severity="WARN",
+                try:
+                    st = feed.stats
+                    await db.upsert_feed_heartbeat(
+                        feed=st.feed,
+                        connected=st.connected,
+                        uptime_seconds=st.current_uptime_seconds(),
+                        total_messages=st.total_messages,
+                        gap_count=st.gap_count,
+                        last_msg_ts_ns=st.last_msg_ts_ns,
+                        last_exchange_ts_ms=st.last_exchange_ts_ms,
+                        updated_ts_ns=ts_ns,
                     )
+                    outage_s = st.current_outage_seconds()
+                    if outage_s > self._cfg.telemetry.outage_alert_seconds and st.connect_count > 0:
+                        await alerts.send(
+                            f"outage:{st.feed}",
+                            f"Feed outage: {st.feed}",
+                            f"Disconnected for {outage_s:.1f}s (gaps={st.gap_count})",
+                            severity="WARN",
+                        )
+                except Exception as exc:
+                    log.exception("telemetry_heartbeat_error", error=str(exc))
 
             # 5. Scheduled daily 08:00 Europe/Stockholm (CET/CEST) summary digest
             await self._maybe_send_daily_summary(
@@ -345,7 +454,7 @@ class RecorderOrchestrator:
                             str(exc),
                             severity="CRIT",
                         )
-                    except OSError:
+                    except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError):
                         pass
                     self._stop_event.set()
                     return exc
@@ -381,11 +490,11 @@ class RecorderOrchestrator:
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
-        self._install_signal_handlers(loop)
+        restore_signals = self._install_signal_handlers(loop)
 
         self._cfg.data_dir.mkdir(parents=True, exist_ok=True)
         lock = RecorderLock(self._cfg.metadata_db_path.with_suffix(".lock"), self._run_id)
-        lock.acquire()
+        lock_acquired = False
 
         db = MetadataDB(self._cfg.metadata_db_path)
         db_connected = False
@@ -393,8 +502,26 @@ class RecorderOrchestrator:
         runner: web.AppRunner | None = None
         clean_shutdown = True
         run_started = False
+        tasks: list[asyncio.Task[Any]] = []
+        stop_targets: list[Any] = []
+
+        async def _stop_and_drain_tasks() -> None:
+            self._stop_event.set()
+            for obj in stop_targets:
+                try:
+                    obj.stop()
+                except Exception as exc:
+                    log.exception("recorder_feed_stop_error", error=str(exc))
+            pending = [t for t in tasks if not t.done()]
+            for t in pending:
+                t.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
         try:
+            lock.acquire()
+            lock_acquired = True
+
             await db.connect()
             db_connected = True
 
@@ -444,6 +571,7 @@ class RecorderOrchestrator:
                     writer=writer,
                     live_state=live_state,
                 )
+                stop_targets.extend([discovery, clob_feed, binance_feed])
                 live_state.attach(
                     clob_feed=clob_feed,
                     binance_feed=binance_feed,
@@ -507,51 +635,82 @@ class RecorderOrchestrator:
                     clean_shutdown = False
 
                 log.info("recorder_stopping", clean=clean_shutdown)
-                discovery.stop()
-                clob_feed.stop()
-                binance_feed.stop()
 
                 # Final heartbeat snapshot before cancelling tasks
-                ts_ns, _ = now_ns()
-                for feed in (clob_feed, binance_feed):
-                    st = feed.stats
-                    await db.upsert_feed_heartbeat(
-                        feed=st.feed,
-                        connected=st.connected,
-                        uptime_seconds=st.current_uptime_seconds(),
-                        total_messages=st.total_messages,
-                        gap_count=st.gap_count,
-                        last_msg_ts_ns=st.last_msg_ts_ns,
-                        last_exchange_ts_ms=st.last_exchange_ts_ms,
-                        updated_ts_ns=ts_ns,
-                    )
+                try:
+                    ts_ns, _ = now_ns()
+                    for feed in (clob_feed, binance_feed):
+                        st = feed.stats
+                        await db.upsert_feed_heartbeat(
+                            feed=st.feed,
+                            connected=st.connected,
+                            uptime_seconds=st.current_uptime_seconds(),
+                            total_messages=st.total_messages,
+                            gap_count=st.gap_count,
+                            last_msg_ts_ns=st.last_msg_ts_ns,
+                            last_exchange_ts_ms=st.last_exchange_ts_ms,
+                            updated_ts_ns=ts_ns,
+                        )
+                except Exception as exc:
+                    log.exception("recorder_final_heartbeat_error", error=str(exc))
 
-                for t in tasks:
-                    t.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                await _stop_and_drain_tasks()
 
                 if fatal_err is not None:
                     raise fatal_err
 
-        except Exception as exc:
-            clean_shutdown = False
-            log.exception("recorder_fatal_error", error=str(exc))
+        except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError | KeyboardInterrupt):
+                if not self._stop_event.is_set():
+                    clean_shutdown = False
+                log.warning("recorder_cancelled", clean=clean_shutdown)
+            else:
+                clean_shutdown = False
+                log.exception("recorder_fatal_error", error=str(exc))
             raise
         finally:
+            try:
+                await _stop_and_drain_tasks()
+            except Exception as exc:
+                log.exception("recorder_task_cleanup_error", error=str(exc))
+
             if runner is not None:
-                await runner.cleanup()
+                try:
+                    await runner.cleanup()
+                except Exception as exc:
+                    log.exception("recorder_runner_cleanup_error", error=str(exc))
+
             if writer is not None:
-                await writer.close()
+                try:
+                    await writer.close()
+                except Exception as exc:
+                    clean_shutdown = False
+                    log.exception("recorder_writer_close_error", error=str(exc))
+
             if db_connected and run_started:
-                stop_ts_ns, _ = now_ns()
-                await db.record_run_stop(self._run_id, stop_ts_ns, clean_shutdown=clean_shutdown)
+                try:
+                    stop_ts_ns, _ = now_ns()
+                    await db.record_run_stop(
+                        self._run_id, stop_ts_ns, clean_shutdown=clean_shutdown
+                    )
+                except Exception as exc:
+                    log.exception("recorder_run_stop_db_error", error=str(exc))
+
             if db_connected:
-                await db.close()
-            lock.release()
+                try:
+                    await db.close()
+                except Exception as exc:
+                    log.exception("recorder_db_close_error", error=str(exc))
+
+            if lock_acquired:
+                lock.release()
+            restore_signals()
+
             if writer is not None:
                 log.info(
                     "recorder_stopped",
                     run_id=self._run_id,
+                    clean=clean_shutdown,
                     parquet_rows=writer.total_written,
                     parquet_files=writer.total_files,
                     dropped_rows=writer.dropped_rows,
