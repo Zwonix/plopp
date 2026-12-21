@@ -376,7 +376,7 @@ async def test_clob_backoff_reset_429_retry_and_rollover_cleanup(
         cfg = PolymarketConfig(
             clob_ws_url=f"ws://127.0.0.1:{port}/ws/market",
             clob_base_url=f"http://127.0.0.1:{port}",
-            ping_interval_seconds=5.0,
+            ping_interval_seconds=0.5,
             heartbeat_timeout_seconds=1.0,
             data_stall_timeout_seconds=2.0,
             book_resync_interval_seconds=60.0,

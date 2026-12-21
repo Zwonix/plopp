@@ -21,6 +21,8 @@ from plopp.dashboard.quality import (
 )
 from plopp.recorder import RecorderAlreadyRunningError, RecorderOrchestrator
 from plopp.replay.replayer import MarketDataReplayer
+from plopp.research.pit_reader import DEFAULT_FREEZE_TS_NS
+from plopp.research.shadow import run_shadow_cli
 from plopp.storage.backup import (
     create_backup,
     find_latest_backup,
@@ -410,6 +412,160 @@ def compact(
     )
     if not any_work:
         typer.echo("Summary: 0 partitions needed compaction.")
+
+
+@app.command()
+def shadow(
+    bankroll: Annotated[
+        float,
+        typer.Option("--bankroll", help="Virtual bankroll in USD (read-only simulation, default: 25.0)."),
+    ] = 25.0,
+    duration_hours: Annotated[
+        float,
+        typer.Option("--duration-hours", help="Duration to run in hours (default: 18.0)."),
+    ] = 18.0,
+    strategy: Annotated[
+        str,
+        typer.Option(
+            "--strategy",
+            help="Shared strategy identifier (naive_phi, naive_phi_twap, buy_favorite, passive_observer, passive_maker).",
+        ),
+    ] = "naive_phi",
+    decision_offset_s: Annotated[
+        float,
+        typer.Option("--decision-offset-s", "--offset-s", help="Seconds before expiry for decisions (default: 300)."),
+    ] = 300.0,
+    timeframes: Annotated[
+        str,
+        typer.Option("--timeframes", help="Comma-separated Polymarket timeframes (default: 15m)."),
+    ] = "15m",
+    max_bet_usd: Annotated[
+        float | None,
+        typer.Option("--max-bet-usd", help="Optional virtual max bet cap in USD (default: 10% of bankroll)."),
+    ] = None,
+    min_net_edge_pp: Annotated[
+        float,
+        typer.Option("--min-net-edge-pp", help="Minimum net edge in probability points (default: 0.02)."),
+    ] = 0.02,
+    max_spread: Annotated[
+        float,
+        typer.Option("--max-spread", help="Maximum executable book spread allowed (default: 0.05)."),
+    ] = 0.05,
+    stale_lockout_s: Annotated[
+        float,
+        typer.Option("--stale-lockout-s", help="Lockout if public feed data exceeds age in seconds."),
+    ] = 10.0,
+    db_out: Annotated[
+        Path,
+        typer.Option("--db-out", help="SQLite WAL path for virtual shadow outputs (outside data/)."),
+    ] = Path("research_out/shadow_paper.sqlite"),
+    report_out: Annotated[
+        Path,
+        typer.Option("--report-out", help="JSON summary output path for virtual shadow dry-run."),
+    ] = Path("research_out/shadow_report.json"),
+    run_id: Annotated[
+        str | None,
+        typer.Option("--run-id", help="Optional shadow run ID for --resume or --status."),
+    ] = None,
+    resume: Annotated[
+        bool,
+        typer.Option("--resume", help="Resume an existing virtual run from SQLite state."),
+    ] = False,
+    dry_smoke: Annotated[
+        bool,
+        typer.Option("--dry-smoke", help="Run 18h-equivalent synthetic offline smoke drill."),
+    ] = False,
+    replay_smoke: Annotated[
+        bool,
+        typer.Option("--replay-smoke", help="Run offline smoke drill against recorded data."),
+    ] = False,
+    smoke_windows: Annotated[
+        int,
+        typer.Option("--smoke-windows", help="Number of windows in --dry-smoke (72 = 18h of 15m)."),
+    ] = 72,
+    raw_dir: Annotated[
+        Path,
+        typer.Option("--raw-dir", help="Read-only Parquet directory for --replay-smoke."),
+    ] = Path("data/raw"),
+    metadata_db: Annotated[
+        Path,
+        typer.Option("--metadata-db", help="Read-only SQLite path for --replay-smoke."),
+    ] = Path("data/metadata.sqlite"),
+    cache_dir: Annotated[
+        Path,
+        typer.Option("--cache-dir", help="Read-only discovery cache dir for --replay-smoke."),
+    ] = Path("research_out/cache"),
+    freeze_ts_ns: Annotated[
+        int,
+        typer.Option("--freeze-ts-ns", help="Discovery freeze cutoff in ns for --replay-smoke."),
+    ] = DEFAULT_FREEZE_TS_NS,
+    status: Annotated[
+        bool,
+        typer.Option("--status", help="Inspect current shadow_paper.sqlite summary and exit."),
+    ] = False,
+) -> None:
+    """Run read-only virtual-bankroll ($25 / 18h) shadow paper dry-run over public feeds (no keys/orders)."""
+    _validate_positive_finite(bankroll, "--bankroll")
+    _validate_positive_finite(duration_hours, "--duration-hours")
+    _validate_positive_finite(decision_offset_s, "--decision-offset-s")
+    if max_bet_usd is not None:
+        _validate_positive_finite(max_bet_usd, "--max-bet-usd")
+    _validate_non_negative_finite(min_net_edge_pp, "--min-net-edge-pp")
+    _validate_positive_finite(max_spread, "--max-spread")
+    _validate_positive_finite(stale_lockout_s, "--stale-lockout-s")
+
+    argv: list[str] = [
+        "--bankroll",
+        str(bankroll),
+        "--duration-hours",
+        str(duration_hours),
+        "--strategy",
+        strategy,
+        "--decision-offset-s",
+        str(decision_offset_s),
+        "--timeframes",
+        timeframes,
+        "--min-net-edge-pp",
+        str(min_net_edge_pp),
+        "--max-spread",
+        str(max_spread),
+        "--stale-lockout-s",
+        str(stale_lockout_s),
+        "--db-out",
+        str(db_out),
+        "--report-out",
+        str(report_out),
+        "--smoke-windows",
+        str(smoke_windows),
+        "--raw-dir",
+        str(raw_dir),
+        "--metadata-db",
+        str(metadata_db),
+        "--cache-dir",
+        str(cache_dir),
+        "--freeze-ts-ns",
+        str(freeze_ts_ns),
+    ]
+    if max_bet_usd is not None:
+        argv.extend(["--max-bet-usd", str(max_bet_usd)])
+    if run_id is not None:
+        argv.extend(["--run-id", run_id])
+    if resume:
+        argv.append("--resume")
+    if dry_smoke:
+        argv.append("--dry-smoke")
+    if replay_smoke:
+        argv.append("--replay-smoke")
+    if status:
+        argv.append("--status")
+
+    try:
+        rc = run_shadow_cli(argv)
+    except (ValueError, RuntimeError) as exc:
+        typer.echo(f"Shadow dry-run error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if rc != 0:
+        raise typer.Exit(code=rc)
 
 
 def main() -> None:

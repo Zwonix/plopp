@@ -39,7 +39,7 @@ def test_cli_help_and_subcommands() -> None:
     """Verify Typer root --help and all subcommand --help routes succeed."""
     res = runner.invoke(app, ["--help"])
     assert res.exit_code == 0
-    for cmd in ("record", "quality-report", "dashboard", "replay", "backup"):
+    for cmd in ("record", "quality-report", "dashboard", "replay", "backup", "compact", "restore-check", "shadow"):
         assert cmd in res.stdout
         sub = runner.invoke(app, [cmd, "--help"])
         assert sub.exit_code == 0, f"{cmd} --help failed: {sub.output}"
@@ -67,3 +67,30 @@ def test_cli_quality_report_replay_and_backup_isolated(tmp_path: Path) -> None:
     assert "Backup written to" in bak.stdout
     archives = list((tmp_path / "data" / "backups").glob("*.tar.gz"))
     assert len(archives) == 1
+
+
+def test_cli_shadow_dry_smoke_isolated(tmp_path: Path) -> None:
+    """Verify `plopp shadow --dry-smoke` executes cleanly without touching data/."""
+    db_out = tmp_path / "shadow_out" / "shadow_paper.sqlite"
+    rpt_out = tmp_path / "shadow_out" / "shadow_report.json"
+    res = runner.invoke(
+        app,
+        [
+            "shadow",
+            "--bankroll",
+            "25",
+            "--duration-hours",
+            "18",
+            "--dry-smoke",
+            "--smoke-windows",
+            "12",
+            "--db-out",
+            str(db_out),
+            "--report-out",
+            str(rpt_out),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "SHADOW_PAPER_ONLY" in res.stdout
+    assert db_out.exists()
+    assert rpt_out.exists()
