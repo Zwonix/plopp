@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -58,6 +59,10 @@ def fit_l2_logistic(X: np.ndarray, y: np.ndarray, l2: float = 1.0, max_iter: int
 
 def purged_kfold_splits(n: int, k: int = 5, embargo: int = 1) -> list[tuple[np.ndarray, np.ndarray]]:
     """Purged k-fold CV splits with embargo around test block boundaries."""
+    if embargo < 0:
+        raise ValueError("embargo must be >= 0")
+    if k < 2:
+        raise ValueError("k must be >= 2")
     if n < k:
         k = max(2, n)
     idx = np.arange(n)
@@ -74,16 +79,50 @@ def purged_kfold_splits(n: int, k: int = 5, embargo: int = 1) -> list[tuple[np.n
     return splits
 
 
+def walk_forward_splits(
+    n: int,
+    *,
+    min_train: int = 10,
+    test_size: int = 5,
+    embargo: int = 1,
+    expanding: bool = True,
+    max_train: int | None = None,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Strictly causal expanding/rolling walk-forward CV splits with embargo gap."""
+    if min_train < 1 or test_size < 1 or embargo < 0:
+        raise ValueError("min_train >= 1, test_size >= 1, embargo >= 0 required")
+    if max_train is not None and max_train < min_train:
+        raise ValueError("max_train must be >= min_train")
+    splits: list[tuple[np.ndarray, np.ndarray]] = []
+    idx = np.arange(n)
+    train_end = min_train
+    while train_end + embargo < n:
+        test_start = train_end + embargo
+        test_end = min(n, test_start + test_size)
+        train_start = 0 if expanding or max_train is None else max(0, train_end - max_train)
+        splits.append((idx[train_start:train_end], idx[test_start:test_end]))
+        train_end = test_end - embargo
+    return splits
+
+
 def naive_phi_prob(ctx: DecisionContext, twap_correction: bool = False) -> float:
     """Naive fair-value benchmark P(Up) = Phi(ln(S/K) / (sigma * sqrt(T_eff)))."""
-    if ctx.spot_price <= 0 or ctx.strike_price <= 0 or ctx.seconds_to_expiry <= 0:
+    if (
+        not math.isfinite(ctx.spot_price)
+        or not math.isfinite(ctx.strike_price)
+        or not math.isfinite(ctx.seconds_to_expiry)
+        or not math.isfinite(ctx.realized_vol_per_sqrt_s)
+        or ctx.spot_price <= 0.0
+        or ctx.strike_price <= 0.0
+        or ctx.seconds_to_expiry <= 0.0
+    ):
         return 0.5
     t_eff = ctx.seconds_to_expiry
     if twap_correction:
         # 60s TWAP averages the last 60s of spot, reducing effective residual variance near expiry
         twap_w = min(60.0, t_eff)
         t_eff = max(1.0, t_eff - (2.0 / 3.0) * twap_w)
-    denom = max(1e-6, ctx.realized_vol_per_sqrt_s * math.sqrt(t_eff))
+    denom = max(1e-6, max(1e-6, ctx.realized_vol_per_sqrt_s) * math.sqrt(t_eff))
     z = math.log(ctx.spot_price / ctx.strike_price) / denom
     return max(0.01, min(0.99, norm_cdf(z)))
 
@@ -112,7 +151,7 @@ class RandomBaselineStrategy(Strategy):
     def on_decision(self, ctx: DecisionContext) -> OrderIntent | None:
         outcome = "Up" if self._rng.random() < 0.5 else "Down"
         book = ctx.up_book if outcome == "Up" else ctx.down_book
-        if book.best_ask is None:
+        if not book.synced or book.best_ask is None:
             return None
         return OrderIntent(
             outcome=outcome,
@@ -132,6 +171,8 @@ class BuyFavoriteStrategy(Strategy):
     version = "1.0"
 
     def on_decision(self, ctx: DecisionContext) -> OrderIntent | None:
+        if not ctx.up_book.synced or not ctx.down_book.synced:
+            return None
         up_mid = ctx.up_book.mid_price
         dn_mid = ctx.down_book.mid_price
         if up_mid is None or dn_mid is None:
@@ -141,15 +182,16 @@ class BuyFavoriteStrategy(Strategy):
         if book.best_ask is None:
             return None
         fav_p = max(up_mid, dn_mid)
+        model_p = min(0.98, fav_p + 0.04)
         return OrderIntent(
             outcome=outcome,
             side="BUY",
             order_type="TAKER",
             limit_price=book.best_ask,
             requested_usd=25.0,
-            model_prob=min(0.98, fav_p + 0.04),
+            model_prob=model_p,
             market_price=fav_p,
-            raw_edge=0.04,
+            raw_edge=model_p - book.best_ask,
             reason="buy_favorite_baseline",
         )
 
@@ -173,14 +215,20 @@ class FairValueTakerStrategy(Strategy):
         self._min_edge = min_edge
 
     def params_dict(self) -> dict[str, Any]:
-        return {"twap_correction": self._twap, "min_edge": self._min_edge}
+        return {
+            "twap_correction": self._twap,
+            "min_edge": self._min_edge,
+            "use_oos_dict": self._oos_probs is not None,
+        }
 
     def predict_up_prob(self, ctx: DecisionContext) -> float:
         if self._oos_probs is not None and ctx.market_slug in self._oos_probs:
-            return float(self._oos_probs[ctx.market_slug])
+            return max(0.01, min(0.99, float(self._oos_probs[ctx.market_slug])))
         return naive_phi_prob(ctx, twap_correction=self._twap)
 
     def on_decision(self, ctx: DecisionContext) -> OrderIntent | None:
+        if not ctx.up_book.synced or not ctx.down_book.synced:
+            return None
         p_up = self.predict_up_prob(ctx)
         p_dn = 1.0 - p_up
 
@@ -261,6 +309,10 @@ class GLMFairValueStrategy(FairValueTakerStrategy):
         min_edge: float = 0.015,
     ) -> None:
         super().__init__(name=name, version=version, twap_correction=False, min_edge=min_edge)
+        if len(mu) != len(feature_cols) or len(sd) != len(feature_cols):
+            raise ValueError("mu and sd lengths must match feature_cols length")
+        if len(weights) != len(feature_cols) + 1:
+            raise ValueError("weights length must equal len(feature_cols) + 1 (including intercept)")
         self._cols = list(feature_cols)
         self._mu = [float(x) for x in mu]
         self._sd = [float(x) if abs(x) >= 1e-8 else 1.0 for x in sd]
@@ -269,6 +321,8 @@ class GLMFairValueStrategy(FairValueTakerStrategy):
     def params_dict(self) -> dict[str, Any]:
         return {
             "feature_cols": self._cols,
+            "mu": [round(m, 6) for m in self._mu],
+            "sd": [round(s, 6) for s in self._sd],
             "weights": [round(w, 6) for w in self._weights],
             "min_edge": self._min_edge,
         }
@@ -314,7 +368,7 @@ class ExperimentRunner:
         forecast_probs_by_slug: dict[str, float],
         market_probs_by_slug: dict[str, float],
         data_window_hash: str,
-        poly_deltas_by_slug: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
+        poly_deltas_by_slug: Mapping[str, Mapping[str, Sequence[dict[str, Any]]]] | None = None,
     ) -> dict[str, Any]:
         # Hard enforcement: refuse unregistered hypotheses!
         self.registry.require_registered(hypothesis_id)
@@ -362,12 +416,15 @@ class ExperimentRunner:
         f_probs: list[float] = []
         m_probs: list[float] = []
         y_list: list[int] = []
+        c_list: list[str] = []
         for m in markets:
             slug = m["slug"]
-            if slug in forecast_probs_by_slug and slug in market_probs_by_slug:
+            win_out = m.get("winning_outcome")
+            if slug in forecast_probs_by_slug and slug in market_probs_by_slug and win_out in ("Up", "Down"):
                 f_probs.append(float(forecast_probs_by_slug[slug]))
                 m_probs.append(float(market_probs_by_slug[slug]))
-                y_list.append(1 if m["winning_outcome"] == "Up" else 0)
+                y_list.append(1 if win_out == "Up" else 0)
+                c_list.append(str(slug))
 
         metrics = summarize_simulation(
             decisions=sim_out["decisions"],
@@ -378,6 +435,7 @@ class ExperimentRunner:
             n_markets_excluded=n_markets_excluded,
             global_trials=trial_num,
             bankroll_usd=risk_config.bankroll_usd,
+            cluster_ids=c_list or None,
         )
         metrics["risk_triggers"] = sim_out["risk_triggers"]
         metrics["oracle_disagreements"] = sim_out["oracle_disagreements"]

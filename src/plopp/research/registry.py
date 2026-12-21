@@ -8,7 +8,7 @@ import json
 import sqlite3
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 
 class UnregisteredHypothesisError(RuntimeError):
@@ -22,6 +22,8 @@ class ComputeBudgetExceededError(RuntimeError):
 _DDL = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
+PRAGMA foreign_keys=ON;
+PRAGMA busy_timeout=30000;
 
 CREATE TABLE IF NOT EXISTS hypotheses (
     hypothesis_id TEXT PRIMARY KEY,
@@ -132,10 +134,16 @@ class ExperimentRegistry:
     def __init__(self, db_path: Path = Path("research_out/experiments.sqlite")) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path))
+        self._conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_DDL)
         self._conn.commit()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def close(self) -> None:
         self._conn.close()
@@ -149,6 +157,8 @@ class ExperimentRegistry:
         description: str,
         is_primary: bool = False,
     ) -> None:
+        if not hypothesis_id or not hypothesis_id.strip():
+            raise ValueError("hypothesis_id must be a non-empty string")
         now_utc = dt.datetime.now(dt.UTC).isoformat()
         self._conn.execute(
             """
@@ -179,11 +189,20 @@ class ExperimentRegistry:
         return int(row["value"]) if row else 0
 
     def increment_trial_counter(self) -> int:
-        self._conn.execute(
-            "UPDATE global_counters SET value = value + 1 WHERE name = 'global_trials'"
-        )
-        self._conn.commit()
-        return self.get_trial_count()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                """
+                INSERT INTO global_counters (name, value) VALUES ('global_trials', 1)
+                ON CONFLICT(name) DO UPDATE SET value = value + 1
+                RETURNING value
+                """
+            ).fetchone()
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return int(row["value"]) if row is not None else self.get_trial_count()
 
     def log_data_access(
         self,
@@ -224,18 +243,31 @@ class ExperimentRegistry:
 
     def mark_holdout_consumed(self, dataset_key: str, freeze_ts_ns: int, reason: str) -> None:
         now_utc = dt.datetime.now(dt.UTC).isoformat()
-        self._conn.execute(
-            """
-            INSERT INTO holdout_state (dataset_key, freeze_ts_ns, consumed, unlocked_utc, reason)
-            VALUES (?, ?, 1, ?, ?)
-            ON CONFLICT(dataset_key) DO UPDATE SET
-                consumed = 1,
-                unlocked_utc = excluded.unlocked_utc,
-                reason = excluded.reason
-            """,
-            (dataset_key, freeze_ts_ns, now_utc, reason),
-        )
-        self._conn.commit()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self._conn.execute(
+                "SELECT consumed FROM holdout_state WHERE dataset_key = ?", (dataset_key,)
+            ).fetchone()
+            if existing is not None and bool(existing["consumed"]):
+                raise PermissionError(
+                    f"Forward holdout '{dataset_key}' is already consumed and cannot be re-marked."
+                )
+            self._conn.execute(
+                """
+                INSERT INTO holdout_state (dataset_key, freeze_ts_ns, consumed, unlocked_utc, reason)
+                VALUES (?, ?, 1, ?, ?)
+                ON CONFLICT(dataset_key) DO UPDATE SET
+                    consumed = 1,
+                    unlocked_utc = excluded.unlocked_utc,
+                    reason = excluded.reason
+                WHERE holdout_state.consumed = 0
+                """,
+                (dataset_key, freeze_ts_ns, now_utc, reason),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
 
     def record_experiment(
         self,

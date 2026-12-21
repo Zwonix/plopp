@@ -376,3 +376,109 @@ async def test_h8_queue_full_emits_gap_marker_and_o4_fast_close_and_date_cache(t
     assert db_gaps[0]["reason"] == "parquet_queue_full"
     assert db_gaps[0]["stream"] == "binance_trades"
 
+
+@pytest.mark.asyncio
+async def test_replayer_tie_breaking_empty_corrupt_and_pause_resume(tmp_data_dir):
+    """Verify stable heap tie-breaking on equal timestamps, empty/corrupt file handling, and pause/resume."""
+    import asyncio
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from plopp.storage.schemas import SCHEMAS
+
+    raw_dir = tmp_data_dir / "raw"
+    part_dir_b = raw_dir / "source=binance" / "table=binance_trades" / "date=2026-12-16"
+    part_dir_p = raw_dir / "source=polymarket" / "table=polymarket_trades" / "date=2026-12-16"
+    part_dir_b.mkdir(parents=True, exist_ok=True)
+    part_dir_p.mkdir(parents=True, exist_ok=True)
+
+    # 1. Valid rows with identical recv_ts_ns=500 across two sources (must not compare dicts in heapq)
+    bt_rows = [
+        {
+            "recv_ts_ns": 500,
+            "monotonic_ns": 1,
+            "exchange_ts_ms": 1,
+            "trade_ts_ms": 1,
+            "local_seq": i,
+            "symbol": "BTCUSDT",
+            "agg_trade_id": i,
+            "first_trade_id": i,
+            "last_trade_id": i,
+            "price": 90000.0 + i,
+            "quantity": 0.1,
+            "is_buyer_maker": False,
+        }
+        for i in range(3)
+    ]
+    pt_rows = [
+        {
+            "recv_ts_ns": 500,
+            "monotonic_ns": 1,
+            "exchange_ts_ms": 1,
+            "local_seq": 10,
+            "market_slug": "m1",
+            "condition_id": "0x1",
+            "asset_id": "a1",
+            "outcome": "Up",
+            "side": "BUY",
+            "price": 0.55,
+            "size": 10.0,
+            "fee_rate_bps": 0.0,
+        },
+        {
+            "recv_ts_ns": 900,
+            "monotonic_ns": 2,
+            "exchange_ts_ms": 2,
+            "local_seq": 11,
+            "market_slug": "m1",
+            "condition_id": "0x1",
+            "asset_id": "a1",
+            "outcome": "Up",
+            "side": "SELL",
+            "price": 0.54,
+            "size": 5.0,
+            "fee_rate_bps": 0.0,
+        },
+    ]
+    pq.write_table(pa.Table.from_pylist(bt_rows, schema=SCHEMAS["binance_trades"]), part_dir_b / "part-1.parquet")
+    pq.write_table(pa.Table.from_pylist([], schema=SCHEMAS["binance_trades"]), part_dir_b / "part-2-empty.parquet")
+    (part_dir_b / "part-3-corrupt.parquet").write_bytes(b"NOT_A_PARQUET_FILE")
+    pq.write_table(pa.Table.from_pylist(pt_rows, schema=SCHEMAS["polymarket_trades"]), part_dir_p / "part-1.parquet")
+
+    rep = MarketDataReplayer(raw_dir, skip_corrupted=True)
+    events = [ev async for ev in rep.stream(speed=0.0)]
+    assert len(events) == 5
+    assert [e.recv_ts_ns for e in events] == [500, 500, 500, 500, 900]
+    assert len(rep.corrupted_files) == 1
+    assert "part-3-corrupt.parquet" in rep.corrupted_files[0][0]
+
+    # Strict mode raises on corrupted file
+    rep_strict = MarketDataReplayer(raw_dir, skip_corrupted=False)
+    with pytest.raises(pa.ArrowException):
+        _ = [ev async for ev in rep_strict.stream(speed=0.0)]
+
+    # 2. Pause/resume & time bounds
+    rep_pr = MarketDataReplayer(raw_dir, sources={"polymarket"}, skip_corrupted=True)
+    seen: list[int] = []
+
+    async def _consume() -> None:
+        async for ev in rep_pr.stream(speed=0.0):
+            seen.append(ev.recv_ts_ns)
+            if len(seen) == 1:
+                rep_pr.pause()
+
+    task = asyncio.create_task(_consume())
+    await asyncio.sleep(0.05)
+    assert rep_pr.paused is True
+    assert seen == [500]
+    rep_pr.resume()
+    await asyncio.wait_for(task, timeout=2.0)
+    assert rep_pr.paused is False
+    assert seen == [500, 900]
+
+    # Time-bounded stream
+    bounded = [ev.recv_ts_ns async for ev in rep_pr.stream(speed=0.0, start_ts_ns=600, end_ts_ns=900)]
+    assert bounded == [900]
+
+
