@@ -2,15 +2,52 @@
 
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 import math
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any
 
-from plopp.config import DashboardThresholds
+from plopp.config import DashboardThresholds, timeframe_to_seconds
+
+_SLUG_TF_RE = re.compile(r"-(\d+[mhd])-\d+$")
+_SEVERE_REASONS = frozenset({"heartbeat_timeout", "ws_closed", "ws_exception"})
+
+
+def infer_interval_seconds(market: dict[str, Any] | None, default: int = 900) -> int:
+    """Infer market window duration in seconds from interval_s, timeframe, or slug."""
+    if not market:
+        return default
+    raw_interval = market.get("interval_s")
+    if raw_interval is not None:
+        try:
+            val = int(raw_interval)
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    tf = market.get("timeframe")
+    if isinstance(tf, str) and tf.strip():
+        try:
+            return timeframe_to_seconds(tf)
+        except (TypeError, ValueError):
+            pass
+    slug = str(market.get("slug") or "").strip().lower()
+    m = _SLUG_TF_RE.search(slug)
+    if m:
+        try:
+            return timeframe_to_seconds(m.group(1))
+        except (TypeError, ValueError):
+            pass
+    start_s = _fmt_iso_ts_s(market.get("event_start_time"))
+    end_s = _fmt_iso_ts_s(market.get("end_date"))
+    if start_s is not None and end_s is not None and end_s > start_s:
+        return max(1, round(end_s - start_s))
+    return default
 
 
 def downsample_series(
@@ -25,6 +62,8 @@ def downsample_series(
         return [points[-1]]
     if max_points == 2:
         return [points[0], points[-1]]
+    if max_points == 3:
+        return [points[0], points[len(points) // 2], points[-1]]
 
     # Always keep first & last; split middle into buckets and pick min/max when value_key is given
     middle = points[1:-1]
@@ -228,22 +267,32 @@ def evaluate_system_status(
                         "time_since_last_incident_s": since_last_s,
                     }
 
-    # Recent gap within last 24h (> warn_gap_seconds or > 0)
+    # Recent gap within last 24h (> warn_gap_seconds or severe disconnect reason)
     cutoff_24h_ns = now_ns - 86400 * 1_000_000_000
     gaps_24h = [g for g in recent_gaps if int(g["recv_ts_ns"]) >= cutoff_24h_ns]
     severe_24h = [
-        g for g in gaps_24h if (g.get("gap_duration_ms") or 0.0) / 1000.0 >= thresholds.warn_gap_seconds
+        g
+        for g in gaps_24h
+        if (g.get("gap_duration_ms") or 0.0) / 1000.0 >= thresholds.warn_gap_seconds
+        or str(g.get("reason") or "") in _SEVERE_REASONS
     ]
     if severe_24h:
-        latest = severe_24h[0]
-        dur_s = (latest.get("gap_duration_ms") or 0.0) / 1000.0
+        latest = max(severe_24h, key=lambda g: int(g["recv_ts_ns"]))
+        raw_dur = latest.get("gap_duration_ms")
+        dur_s = float(raw_dur) / 1000.0 if raw_dur is not None else None
         hhmm = _fmt_hhmm_utc(int(latest["recv_ts_ns"]))
+        if dur_s is not None and dur_s > 0:
+            reason_sv = f"{_human_feed_name(latest['feed'], 'sv')} tystnade i {dur_s:.0f} sekunder kl {hhmm} UTC men återanslöts automatiskt."
+            reason_en = f"{_human_feed_name(latest['feed'], 'en')} paused for {dur_s:.0f} seconds at {hhmm} UTC and reconnected automatically."
+        else:
+            reason_sv = f"{_human_feed_name(latest['feed'], 'sv')} hade ett avbrott ({latest.get('reason', 'gap')}) kl {hhmm} UTC och återanslöts automatiskt."
+            reason_en = f"{_human_feed_name(latest['feed'], 'en')} experienced an interruption ({latest.get('reason', 'gap')}) at {hhmm} UTC and reconnected automatically."
         return {
             "level": "warn",
             "headline_sv": "Något behöver uppmärksamhet",
             "headline_en": "Something needs attention",
-            "reason_sv": f"{_human_feed_name(latest['feed'], 'sv')} tystnade i {dur_s:.0f} sekunder kl {hhmm} UTC men återanslöts automatiskt.",
-            "reason_en": f"{_human_feed_name(latest['feed'], 'en')} paused for {dur_s:.0f} seconds at {hhmm} UTC and reconnected automatically.",
+            "reason_sv": reason_sv,
+            "reason_en": reason_en,
             "uptime_24h_pct": uptime_24h,
             "time_since_last_incident_s": since_last_s,
         }
@@ -259,9 +308,20 @@ def evaluate_system_status(
             "time_since_last_incident_s": since_last_s,
         }
 
+    if mode == "historical":
+        return {
+            "level": "warn",
+            "headline_sv": "Historiskt visningsläge",
+            "headline_en": "Historical read-only view",
+            "reason_sv": "Ingen live-inspelning är aktiv just nu; visar sparad historisk data.",
+            "reason_en": "No live recorder is running right now; displaying previously saved data.",
+            "uptime_24h_pct": uptime_24h,
+            "time_since_last_incident_s": since_last_s,
+        }
+
     # All clear!
     if gaps_24h:
-        latest = gaps_24h[0]
+        latest = max(gaps_24h, key=lambda g: int(g["recv_ts_ns"]))
         hhmm = _fmt_hhmm_utc(int(latest["recv_ts_ns"]))
         return {
             "level": "ok",
@@ -294,9 +354,17 @@ def build_calendar_progress(
     """Build 28-day recording progress ring and day-by-day calendar strip."""
     recorded_dates: set[str] = set()
     if raw_dir.exists():
-        for d in raw_dir.glob("source=*/table=*/date=*"):
-            if d.is_dir():
-                recorded_dates.add(d.name.split("=", 1)[-1])
+        try:
+            for d in raw_dir.glob("source=*/table=*/date=*"):
+                if d.is_dir():
+                    d_part = d.name.split("=", 1)[-1]
+                    try:
+                        dt.date.fromisoformat(d_part)
+                    except ValueError:
+                        continue
+                    recorded_dates.add(d_part)
+        except OSError:
+            pass
 
     mkts_by_date: dict[str, int] = {}
     for m in markets_list:
@@ -381,17 +449,23 @@ def compute_quality_and_power(
     passing = 0
     excluded = 0
 
-    bad_drift_ns = [
+    bad_drift_ns = sorted(
         int(d["ts_ns"])
         for d in clock_drift_history
         if d.get("offset_ms") is not None and abs(float(d["offset_ms"])) > thresholds.error_drift_ms
-    ]
-    severe_gaps = [
-        g
+    )
+    severe_gap_ns = sorted(
+        int(g["recv_ts_ns"])
         for g in gap_events
         if (g.get("gap_duration_ms") or 0.0) / 1000.0 > thresholds.warn_gap_seconds
-        or str(g.get("reason") or "") in ("heartbeat_timeout", "ws_closed", "ws_exception")
-    ]
+        or str(g.get("reason") or "") in _SEVERE_REASONS
+    )
+
+    def _has_in_range(sorted_ts: list[int], lo: int, hi: int) -> bool:
+        if not sorted_ts:
+            return False
+        idx = bisect.bisect_left(sorted_ts, lo)
+        return idx < len(sorted_ts) and sorted_ts[idx] <= hi
 
     for m in markets_list:
         if m.get("winning_outcome"):
@@ -404,16 +478,17 @@ def compute_quality_and_power(
         end_s = _fmt_iso_ts_s(m.get("end_date"))
         start_s = _fmt_iso_ts_s(m.get("event_start_time"))
         if start_s is None and end_s is not None:
-            start_s = end_s - 900.0
+            start_s = end_s - float(infer_interval_seconds(m))
 
+        res_status = str(m.get("resolution_status") or "").strip().lower()
         is_excluded = False
-        if m.get("closed") and not m.get("winning_outcome"):
+        if (m.get("closed") or res_status == "voided_or_stale") and not m.get("winning_outcome"):
             is_excluded = True
         elif start_s is not None and end_s is not None:
             w_start_ns = int(start_s * 1e9)
             w_end_ns = int(end_s * 1e9)
-            if any(w_start_ns <= int(g["recv_ts_ns"]) <= w_end_ns for g in severe_gaps) or any(
-                w_start_ns <= ts <= w_end_ns for ts in bad_drift_ns
+            if _has_in_range(severe_gap_ns, w_start_ns, w_end_ns) or _has_in_range(
+                bad_drift_ns, w_start_ns, w_end_ns
             ):
                 is_excluded = True
 
@@ -678,10 +753,14 @@ def compute_latency_detail(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
         SELECT ts_ns, region, target, rtt_ms
-        FROM latency_probes
-        WHERE rtt_ms IS NOT NULL
+        FROM (
+            SELECT id, ts_ns, region, target, rtt_ms,
+                   ROW_NUMBER() OVER (PARTITION BY region, target ORDER BY id DESC) AS rn
+            FROM latency_probes
+            WHERE rtt_ms IS NOT NULL
+        )
+        WHERE rn <= 500
         ORDER BY id DESC
-        LIMIT 1000
         """
     ).fetchall()
 
@@ -739,34 +818,40 @@ def compute_data_growth(raw_dir: Path, free_bytes: int) -> dict[str, Any]:
 
     def _walk_parquet(root: Path) -> None:
         nonlocal min_mtime, max_mtime, total_bytes
-        with os.scandir(root) as it:
-            for entry in it:
-                if entry.is_dir(follow_symlinks=False):
-                    _walk_parquet(Path(entry.path))
-                elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".parquet"):
-                    st = entry.stat(follow_symlinks=False)
-                    sz = int(st.st_size)
-                    total_bytes += sz
-                    mtime = float(st.st_mtime)
-                    min_mtime = mtime if min_mtime is None else min(min_mtime, mtime)
-                    max_mtime = mtime if max_mtime is None else max(max_mtime, mtime)
+        try:
+            with os.scandir(root) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            _walk_parquet(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".parquet"):
+                            st = entry.stat(follow_symlinks=False)
+                            sz = int(st.st_size)
+                            total_bytes += sz
+                            mtime = float(st.st_mtime)
+                            min_mtime = mtime if min_mtime is None else min(min_mtime, mtime)
+                            max_mtime = mtime if max_mtime is None else max(max_mtime, mtime)
 
-                    pq_parts = Path(entry.path).parts
-                    src = "other"
-                    for part in pq_parts:
-                        if part.startswith("source="):
-                            src = part.split("=", 1)[-1]
-                            break
-                    e = by_source.setdefault(
-                        src, {"source": src, "files": 0, "size_mb": 0.0, "_bytes": 0}
-                    )
-                    e["files"] += 1
-                    e["_bytes"] += sz
+                            pq_parts = Path(entry.path).parts
+                            src = "other"
+                            for part in pq_parts:
+                                if part.startswith("source="):
+                                    src = part.split("=", 1)[-1]
+                                    break
+                            e = by_source.setdefault(
+                                src, {"source": src, "files": 0, "size_mb": 0.0, "_bytes": 0}
+                            )
+                            e["files"] += 1
+                            e["_bytes"] += sz
 
-                    hour_key = dt.datetime.fromtimestamp(mtime, tz=dt.UTC).strftime(
-                        "%Y-%m-%d %H:00"
-                    )
-                    hourly_bytes[hour_key] = hourly_bytes.get(hour_key, 0) + sz
+                            hour_key = dt.datetime.fromtimestamp(mtime, tz=dt.UTC).strftime(
+                                "%Y-%m-%d %H:00"
+                            )
+                            hourly_bytes[hour_key] = hourly_bytes.get(hour_key, 0) + sz
+                    except OSError:
+                        continue
+        except OSError:
+            return
 
     _walk_parquet(raw_dir)
 

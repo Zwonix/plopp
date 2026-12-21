@@ -82,6 +82,11 @@ html, body {
   overflow-x: hidden;
 }
 
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .mono {
   font-family: "Cascadia Mono", "JetBrains Mono", "Consolas", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-variant-numeric: tabular-nums;
@@ -641,6 +646,36 @@ body.state-err .drafting-plane {
 
 .slug-code {
   color: var(--dim);
+}
+
+.tf-switcher {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  background: var(--inset);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.tf-btn {
+  border: 0;
+  border-right: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+
+.tf-btn:last-child {
+  border-right: 0;
+}
+
+.tf-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .bench-heading-row {
@@ -2010,6 +2045,55 @@ body.state-err .drafting-plane {
   letter-spacing: 0.06em;
 }
 
+.pilot-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid rgba(240, 180, 41, 0.45);
+  background: var(--warn-soft);
+  border-radius: 3px;
+}
+
+.pilot-banner.is-powered {
+  border-color: rgba(16, 214, 133, 0.35);
+  background: var(--up-soft);
+}
+
+.pilot-copy {
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.shadow-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border: 1px solid var(--border);
+  background: var(--inset);
+  border-radius: 3px;
+  font-size: 11.5px;
+}
+
+.shadow-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.shadow-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+}
+
 /* INTERACTIVE TERMS, DRAWERS, MODALS & SKELETON */
 .term {
   font: inherit;
@@ -2287,5 +2371,22 @@ body.no-anim *::after {
   }
   .feeds-rack {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .spot-hero {
+    font-size: 21px;
+  }
+  .odds-num {
+    font-size: 20px;
+  }
+  .tape-row {
+    grid-template-columns: 58px 70px 44px 1fr 54px;
+    font-size: 10.5px;
+  }
+  .ob-row {
+    grid-template-columns: 62px 1fr 66px;
+    font-size: 11px;
   }
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import random
+import threading
 import time
 from typing import Any
 
@@ -21,6 +22,7 @@ class DemoDataGenerator:
 
     def __init__(self, config: AppConfig) -> None:
         self._cfg = config
+        self._lock = threading.RLock()
         self._started = time.monotonic()
         self._rng = random.Random(42)
         self._strike = 92380.50
@@ -165,6 +167,10 @@ class DemoDataGenerator:
         return poly_outcomes, bin_ob
 
     def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self._snapshot_locked()
+
+    def _snapshot_locked(self) -> dict[str, Any]:
         self._step()
         now_s = int(time.time())
         now_ns = now_s * 1_000_000_000
@@ -510,6 +516,18 @@ class DemoDataGenerator:
             "data_growth": data_growth,
             "collected": collected,
             "plain_events": plain_events,
+            "research": {
+                "global_trials": 0,
+                "experiments_count": 0,
+                "hypotheses_count": 0,
+                "best": None,
+                "recent": [],
+                "n_req_2pp": 4900,
+                "n_more_needed": 4900,
+                "is_underpowered": True,
+                "power_label": "UNDERPOWERED (PILOT - insufficient sample)",
+                "shadow_paper": {"present": False, "status": "not_running", "tables": {}, "total_records": 0},
+            },
             "disk": {
                 "used_percent": 44.2,
                 "free_gb": 211.4,
@@ -566,6 +584,8 @@ class DemoDataGenerator:
                         "slug": slug,
                         "condition_id": "0xdemo",
                         "question": "Bitcoin Up or Down (Demo)",
+                        "timeframe": "15m",
+                        "interval_s": 900,
                         "price_to_beat": self._strike,
                         "event_start_time": dt.datetime.fromtimestamp(start_s, tz=dt.UTC).isoformat(),
                         "end_date": dt.datetime.fromtimestamp(end_s, tz=dt.UTC).isoformat(),

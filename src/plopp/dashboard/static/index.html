@@ -59,32 +59,32 @@
       </div>
 
       <!-- Inline Workspace Tabs (shown in Avancerat mode right inside the bezel) -->
-      <nav id="adv-tabs" class="console-tabs hidden" aria-label="Observatory Views">
-        <button class="tab-item active" data-tab="overview"><span class="tab-num">01</span><span data-i18n="tab_overview">Översikt</span></button>
-        <button class="tab-item" data-tab="arena"><span class="tab-num">02</span><span data-i18n="tab_arena">Orderbok &amp; Sim</span></button>
-        <button class="tab-item" data-tab="telemetry"><span class="tab-num">03</span><span data-i18n="tab_telemetry">Telemetri &amp; Klocka</span></button>
-        <button class="tab-item" data-tab="research"><span class="tab-num">04</span><span data-i18n="tab_research">Forskning</span></button>
+      <nav id="adv-tabs" class="console-tabs hidden" role="tablist" aria-label="Observatory Views" data-i18n-aria="aria_tabs">
+        <button id="tab-overview" class="tab-item active" type="button" role="tab" aria-selected="true" aria-controls="pane-overview" data-tab="overview"><span class="tab-num">01</span><span data-i18n="tab_overview">Översikt</span></button>
+        <button id="tab-arena" class="tab-item" type="button" role="tab" aria-selected="false" aria-controls="pane-arena" data-tab="arena"><span class="tab-num">02</span><span data-i18n="tab_arena">Orderbok &amp; Sim</span></button>
+        <button id="tab-telemetry" class="tab-item" type="button" role="tab" aria-selected="false" aria-controls="pane-telemetry" data-tab="telemetry"><span class="tab-num">03</span><span data-i18n="tab_telemetry">Telemetri &amp; Klocka</span></button>
+        <button id="tab-research" class="tab-item" type="button" role="tab" aria-selected="false" aria-controls="pane-research" data-tab="research"><span class="tab-num">04</span><span data-i18n="tab_research">Forskning</span></button>
       </nav>
 
       <div class="console-controls">
-        <div class="rocker" role="group" aria-label="Detail level">
-          <button class="rocker-btn active" id="btn-simple" data-mode="simple" data-i18n="simple">Enkel</button>
-          <button class="rocker-btn" id="btn-advanced" data-mode="advanced" data-i18n="advanced">Avancerat</button>
+        <div class="rocker" role="group" aria-label="Detail level" data-i18n-aria="aria_detail">
+          <button class="rocker-btn active" id="btn-simple" type="button" aria-pressed="true" data-mode="simple" data-i18n="simple">Enkel</button>
+          <button class="rocker-btn" id="btn-advanced" type="button" aria-pressed="false" data-mode="advanced" data-i18n="advanced">Avancerat</button>
         </div>
 
-        <button class="tool-btn tool-stream" id="btn-happening" type="button" title="Visa händelselogg">
+        <button class="tool-btn tool-stream" id="btn-happening" type="button" aria-expanded="false" aria-controls="events-drawer" title="Visa händelselogg" data-i18n-title="tip_happening">
           <span class="stream-dot" aria-hidden="true"></span>
           <span data-i18n="show_happening">Händer just nu</span>
         </button>
 
-        <div class="rocker rocker-compact mono" role="group" aria-label="Language">
-          <button class="rocker-btn active" data-lang="sv">SV</button>
-          <button class="rocker-btn" data-lang="en">EN</button>
+        <div class="rocker rocker-compact mono" role="group" aria-label="Language" data-i18n-aria="aria_lang">
+          <button class="rocker-btn active" type="button" aria-pressed="true" data-lang="sv">SV</button>
+          <button class="rocker-btn" type="button" aria-pressed="false" data-lang="en">EN</button>
         </div>
 
-        <button class="tool-btn tool-sq" id="btn-theme" type="button" title="Växla Nocturne / Arkivpapper [T]" aria-label="Toggle theme">&#9790;</button>
-        <button class="tool-btn tool-sq" id="btn-anim" type="button" title="Pausa animationer [P]" aria-label="Pause animations">&#10074;&#10074;</button>
-        <button class="tool-btn tool-sq mono" id="btn-help" type="button" title="Ordlista &amp; guide [?]" aria-label="Help and glossary">?</button>
+        <button class="tool-btn tool-sq" id="btn-theme" type="button" title="Växla Nocturne / Arkivpapper [T]" aria-label="Växla tema" data-i18n-title="tip_theme" data-i18n-aria="aria_theme">&#9790;</button>
+        <button class="tool-btn tool-sq" id="btn-anim" type="button" aria-pressed="false" title="Pausa animationer [P]" aria-label="Pausa animationer" data-i18n-title="tip_anim" data-i18n-aria="aria_anim">&#10074;&#10074;</button>
+        <button class="tool-btn tool-sq mono" id="btn-help" type="button" aria-expanded="false" aria-controls="help-drawer" title="Ordlista &amp; guide [?]" aria-label="Ordlista och guide" data-i18n-title="tip_help" data-i18n-aria="aria_help">?</button>
         <button class="tool-btn tool-export" id="btn-export" type="button" data-i18n="export_btn">Spara HTML</button>
       </div>
     </div>
@@ -116,7 +116,7 @@
       <!-- ================================================================ -->
       <!-- VIEW 01: OVERVIEW                                                 -->
       <!-- ================================================================ -->
-      <div class="tab-pane active" data-pane="overview">
+      <div id="pane-overview" class="tab-pane active" role="tabpanel" aria-labelledby="tab-overview" data-pane="overview">
 
         <!-- 1. ARCHITECTURAL SYSTEM HEALTH BAND -->
         <section id="hero-banner" class="panel-frame health-band level-ok" aria-live="polite">
@@ -168,12 +168,13 @@
           <div class="bench-head">
             <div class="bench-title-group">
               <div class="eyebrow mono">
-                <span class="live-chip"><i class="led"></i><span data-i18n="live_window_chip">AKTIVT 15M-FÖNSTER</span></span>
+                <span class="live-chip"><i class="led"></i><span id="live-window-chip-lbl" data-i18n="live_window_chip">AKTIVT 15M-FÖNSTER</span></span>
                 <span id="live-slug-pill" class="slug-code">--</span>
+                <div id="active-tf-switcher" class="tf-switcher hidden mono" role="group" aria-label="Active timeframe"></div>
                 <span id="twap-zone-flag" class="stamp stamp-amber hidden" data-i18n="twap_zone_badge">CHAINLINK 60s TWAP-ZON</span>
               </div>
               <div class="bench-heading-row">
-                <h2 data-i18n="just_now_title">Bitcoin 15-minutersmarknad</h2>
+                <h2 id="workbench-title" data-i18n="just_now_title">Bitcoin 15-minutersmarknad</h2>
                 <span id="live-verdict-pill" class="verdict-tag mono">--</span>
               </div>
               <p class="bench-sub" data-i18n="up_down_explain">"Up" betyder att slutpriset (Chainlink 60s TWAP) är lika med eller högre än startpriset.</p>
@@ -184,10 +185,10 @@
               <div class="phase-labels mono">
                 <span>00:00 <em data-i18n="phase_start">Start låst</em></span>
                 <span id="phase-pct-lbl" class="phase-cur">--%</span>
-                <span class="twap-lbl">14:00–15:00 <button class="term term-inline" data-term="oracle" type="button">TWAP</button></span>
+                <span class="twap-lbl"><span id="phase-twap-range">14:00–15:00</span> <button class="term term-inline" data-term="oracle" type="button">TWAP</button></span>
               </div>
               <div class="phase-track">
-                <div class="phase-twap-band" title="Chainlink 60s TWAP settlement window"></div>
+                <div id="phase-twap-band" class="phase-twap-band" title="Chainlink 60s TWAP-fönster" data-i18n-title="tip_twap_band"></div>
                 <div id="phase-fill" class="phase-fill" style="width: 0%"></div>
                 <div id="phase-needle" class="phase-needle" style="left: 0%"></div>
               </div>
@@ -200,7 +201,7 @@
             <div class="bench-left">
               <!-- Chronometer + Spot vs Strike -->
               <div class="chrono-spot-row">
-                <div class="chrono-gauge" aria-label="Window countdown">
+                <div class="chrono-gauge" aria-label="Nedräkning för fönster" data-i18n-aria="aria_countdown">
                   <svg class="chrono-svg" viewBox="0 0 120 120">
                     <g id="chrono-ticks" class="chrono-ticks"></g>
                     <circle class="chrono-track" cx="60" cy="60" r="45"></circle>
@@ -380,7 +381,7 @@
       <!-- ================================================================ -->
       <!-- VIEW 02: ORDERBOOK, BOOK-WALK SIMULATOR & TAPE                    -->
       <!-- ================================================================ -->
-      <div class="tab-pane hidden" data-pane="arena">
+      <div id="pane-arena" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-arena" data-pane="arena">
         <section class="panel-frame sim-workbench">
           <div class="panel-head">
             <div>
@@ -389,16 +390,16 @@
               <p class="muted" data-i18n="sim_sub">Simulerar exakt vad ett marknadsköp kostar i den riktiga orderboken just nu inklusive kurvavgift och prisglidning.</p>
             </div>
             <div class="sim-toolbar">
-              <div class="rocker" role="group" aria-label="Contract side">
-                <button class="rocker-btn active" id="sim-side-up" data-sim-side="Up" data-i18n="sim_buy_up">Köp UP</button>
-                <button class="rocker-btn" id="sim-side-down" data-sim-side="Down" data-i18n="sim_buy_down">Köp DOWN</button>
+              <div class="rocker" role="group" aria-label="Contract side" data-i18n-aria="aria_contract_side">
+                <button class="rocker-btn active" id="sim-side-up" type="button" aria-pressed="true" data-sim-side="Up" data-i18n="sim_buy_up">Köp UP</button>
+                <button class="rocker-btn" id="sim-side-down" type="button" aria-pressed="false" data-sim-side="Down" data-i18n="sim_buy_down">Köp DOWN</button>
               </div>
               <div class="sim-presets mono" id="sim-presets">
-                <button class="chip-btn" data-usd="25">$25</button>
-                <button class="chip-btn active" data-usd="100">$100</button>
-                <button class="chip-btn" data-usd="250">$250</button>
-                <button class="chip-btn" data-usd="500">$500</button>
-                <button class="chip-btn" data-usd="1000">$1k</button>
+                <button class="chip-btn" type="button" data-usd="25">$25</button>
+                <button class="chip-btn active" type="button" data-usd="100">$100</button>
+                <button class="chip-btn" type="button" data-usd="250">$250</button>
+                <button class="chip-btn" type="button" data-usd="500">$500</button>
+                <button class="chip-btn" type="button" data-usd="1000">$1k</button>
               </div>
             </div>
           </div>
@@ -497,7 +498,7 @@
       <!-- ================================================================ -->
       <!-- VIEW 03: TELEMETRY, NTP CLOCK TRACE & INCIDENTS                   -->
       <!-- ================================================================ -->
-      <div class="tab-pane hidden" data-pane="telemetry">
+      <div id="pane-telemetry" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-telemetry" data-pane="telemetry">
         <div class="telemetry-duo">
           <!-- Latency Benchmarks -->
           <section class="panel-frame">
@@ -548,9 +549,9 @@
               <h2><span data-i18n="incidents_title">Luckor &amp; avbrottsradar</span> <button class="term term-inline" data-term="sequence_gap" type="button">[?]</button></h2>
               <p class="muted" data-i18n="incidents_sub">Klicka på en markering i tidslinjen för att inspektera orsak och återställning.</p>
             </div>
-            <div class="rocker mono" id="inc-window-seg">
-              <button class="rocker-btn active" data-win="24h">24H</button>
-              <button class="rocker-btn" data-win="7d">7D</button>
+            <div class="rocker mono" id="inc-window-seg" role="group" aria-label="Incident window" data-i18n-aria="aria_inc_window">
+              <button class="rocker-btn active" type="button" aria-pressed="true" data-win="24h">24H</button>
+              <button class="rocker-btn" type="button" aria-pressed="false" data-win="7d">7D</button>
             </div>
           </div>
 
@@ -593,7 +594,7 @@
       <!-- ================================================================ -->
       <!-- VIEW 04: RESEARCH LAB & PROTOCOL                                  -->
       <!-- ================================================================ -->
-      <div class="tab-pane hidden" data-pane="research">
+      <div id="pane-research" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-research" data-pane="research">
         <section class="panel-frame">
           <div class="panel-head">
             <div>
@@ -621,6 +622,19 @@
               <span id="res-power-pill" class="stamp stamp-warn">PILOT · UNDERPOWERED</span>
               <span id="res-trials-pill" class="stamp stamp-muted">0 försök</span>
             </div>
+          </div>
+
+          <div id="res-pilot-banner" class="pilot-banner">
+            <span class="stamp stamp-warn mono" id="res-pilot-badge">PILOT · UNDERPOWERED</span>
+            <span id="res-pilot-copy" class="pilot-copy"></span>
+          </div>
+
+          <div class="shadow-strip mono" id="res-shadow-strip">
+            <div class="shadow-head">
+              <span class="shadow-title" data-i18n="shadow_title">SHADOW PAPER DRY-RUN (READ-ONLY)</span>
+              <span id="shadow-status-pill" class="stamp stamp-muted">--</span>
+            </div>
+            <span id="shadow-detail-text" class="muted">--</span>
           </div>
 
           <div class="ledger-kpis mono">
@@ -661,35 +675,35 @@
   </main>
 
   <!-- SLIDE-IN DRAWERS -->
-  <aside id="help-drawer" class="drawer hidden" aria-hidden="true">
+  <aside id="help-drawer" class="drawer hidden" role="dialog" aria-modal="false" aria-labelledby="help-drawer-title" aria-hidden="true">
     <div class="drawer-head">
       <div>
         <div class="eyebrow mono">MANUAL &amp; GLOSSARY</div>
-        <h2 data-i18n="help_title">Så fungerar det här &amp; Ordlista</h2>
+        <h2 id="help-drawer-title" data-i18n="help_title">Så fungerar det här &amp; Ordlista</h2>
       </div>
-      <button id="close-help" class="tool-btn tool-sq" type="button" aria-label="Stäng">&times;</button>
+      <button id="close-help" class="tool-btn tool-sq" type="button" aria-label="Stäng" data-i18n-aria="aria_close">&times;</button>
     </div>
     <div class="drawer-body">
       <h3 data-i18n="guide_title">Studien i 5 steg</h3>
       <ol class="guide-steps">
-        <li><strong data-i18n="step1_t">1. Spela in (28 d)</strong><p data-i18n="step1_d">Systemet sparar publika orderböcker och avslut dygnet runt utan handel.</p></li>
-        <li><strong data-i18n="step2_t">2. Datakvalitet</strong><p data-i18n="step2_d">Fönster med luckor &gt; 5 s eller klockfel &gt; 100 ms exkluderas mekaniskt.</p></li>
-        <li><strong data-i18n="step3_t">3. Analysera 75%</strong><p data-i18n="step3_d">Modeller testas endast på data före freeze-datum.</p></li>
-        <li><strong data-i18n="step4_t">4. Holdout EN gång</strong><p data-i18n="step4_d">Orörd framåtdata avgör om en verklig netto-edge finns.</p></li>
-        <li><strong data-i18n="step5_t">5. Beslut</strong><p data-i18n="step5_d">GO / PIVOT / EXTEND / STOP — noll edge är ett värdefullt resultat.</p></li>
+        <li><strong data-i18n="step1_t">Spela in (28 d)</strong><p data-i18n="step1_d">Systemet sparar publika orderböcker och avslut dygnet runt utan handel.</p></li>
+        <li><strong data-i18n="step2_t">Datakvalitet</strong><p data-i18n="step2_d">Fönster med luckor &gt; 5 s eller klockfel &gt; 100 ms exkluderas mekaniskt.</p></li>
+        <li><strong data-i18n="step3_t">Analysera 75%</strong><p data-i18n="step3_d">Modeller testas endast på data före freeze-datum.</p></li>
+        <li><strong data-i18n="step4_t">Holdout EN gång</strong><p data-i18n="step4_d">Orörd framåtdata avgör om en verklig netto-edge finns.</p></li>
+        <li><strong data-i18n="step5_t">Beslut</strong><p data-i18n="step5_d">GO / PIVOT / EXTEND / STOP — noll edge är ett värdefullt resultat.</p></li>
       </ol>
       <h3 data-i18n="glossary_title">Ordlista (enkla förklaringar)</h3>
       <div id="glossary-list" class="glossary-list"></div>
     </div>
   </aside>
 
-  <aside id="events-drawer" class="drawer hidden" aria-hidden="true">
+  <aside id="events-drawer" class="drawer hidden" role="dialog" aria-modal="false" aria-labelledby="events-drawer-title" aria-hidden="true">
     <div class="drawer-head">
       <div>
         <div class="eyebrow mono">PLAIN-LANGUAGE STREAM</div>
-        <h2 data-i18n="happening_title">Vad som händer just nu</h2>
+        <h2 id="events-drawer-title" data-i18n="happening_title">Vad som händer just nu</h2>
       </div>
-      <button id="close-events" class="tool-btn tool-sq" type="button" aria-label="Stäng">&times;</button>
+      <button id="close-events" class="tool-btn tool-sq" type="button" aria-label="Stäng" data-i18n-aria="aria_close">&times;</button>
     </div>
     <div class="drawer-body">
       <div id="plain-events-list" class="plain-events-list mono"></div>
