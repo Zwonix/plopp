@@ -196,16 +196,19 @@ def test_cli_compact_dry_run_command(tmp_path: Path):
 async def test_hourly_compaction_dashboard_order_day_rollover_lock_and_prebackup(tmp_path: Path):
     """Verify closed hours compact safely, keep live part files first, and roll cleanly into daily files."""
     raw_dir = tmp_path / "raw"
-    # Build simulated "today" = 2026-12-20T05:20:00Z with parts stamped 02Z (old), 03Z (too recent), and 05Z (active)
-    sim_now = dt.datetime(2026, 12, 20, 5, 20, 0, tzinfo=dt.UTC)
-    day_str = "2026-12-20"
+    # Build simulated "today" = yesterday 05:20:00Z with parts stamped 02Z (old), 03Z (too recent), and 05Z (active)
+    sim_now = (dt.datetime.now(dt.UTC) - dt.timedelta(days=1)).replace(
+        hour=5, minute=20, second=0, microsecond=0
+    )
+    day_str = sim_now.strftime("%Y-%m-%d")
+    day_compact = sim_now.strftime("%Y%m%d")
     part_dir = raw_dir / "source=polymarket" / "table=polymarket_trades" / f"date={day_str}"
     part_dir.mkdir(parents=True, exist_ok=True)
 
     writer = ParquetBatchWriter(raw_dir, StorageConfig(batch_size=1, flush_interval_seconds=60.0))
 
     def _emit_at(hh: int, idx: int, recv_s_offset: int, age_s: float) -> None:
-        base_ts_ns = int(dt.datetime(2026, 12, 20, hh, 1, idx, tzinfo=dt.UTC).timestamp()) * 1_000_000_000 + recv_s_offset
+        base_ts_ns = int(sim_now.replace(hour=hh, minute=1, second=idx).timestamp()) * 1_000_000_000 + recv_s_offset
         before = set(part_dir.glob("*.parquet"))
         writer._write_partition_batch(
             ("polymarket", "polymarket_trades", day_str),
@@ -227,7 +230,7 @@ async def test_hourly_compaction_dashboard_order_day_rollover_lock_and_prebackup
             ],
         )
         created = (set(part_dir.glob("*.parquet")) - before).pop()
-        target = part_dir / f"part-20261220T{hh:02d}01{idx:02d}Z-testrun-{idx:06d}.parquet"
+        target = part_dir / f"part-{day_compact}T{hh:02d}01{idx:02d}Z-testrun-{idx:06d}.parquet"
         os.replace(created, target)
         mt = sim_now.timestamp() - age_s
         os.utime(target, (mt, mt))
@@ -243,15 +246,15 @@ async def test_hourly_compaction_dashboard_order_day_rollover_lock_and_prebackup
 
     hr_res = compact_closed_hours(raw_dir, min_age_seconds=300.0, now_utc=sim_now)
     by_scope = {r.date: r for r in hr_res}
-    assert by_scope["2026-12-20T02"].status == "compacted"
-    assert by_scope["2026-12-20T02"].files_before == 3
-    assert by_scope["2026-12-20T02"].files_after == 1
-    assert by_scope["2026-12-20T03"].reason == "too_recent"
-    assert by_scope["2026-12-20T05"].reason == "active_hour"
+    assert by_scope[f"{day_str}T02"].status == "compacted"
+    assert by_scope[f"{day_str}T02"].files_before == 3
+    assert by_scope[f"{day_str}T02"].files_after == 1
+    assert by_scope[f"{day_str}T03"].reason == "too_recent"
+    assert by_scope[f"{day_str}T05"].reason == "active_hour"
 
     # Second pass skips compacted hour cleanly
     hr_res2 = compact_closed_hours(raw_dir, min_age_seconds=300.0, now_utc=sim_now)
-    assert {r.date: r.reason for r in hr_res2}["2026-12-20T02"] == "already_compacted"
+    assert {r.date: r.reason for r in hr_res2}[f"{day_str}T02"] == "already_compacted"
 
     # Dashboard _latest_parquet_rows must still read latest live part (hour 05) first!
     tail_rows = _latest_parquet_rows(raw_dir, "polymarket", "polymarket_trades", max_files=1, max_rows=10)
@@ -264,8 +267,8 @@ async def test_hourly_compaction_dashboard_order_day_rollover_lock_and_prebackup
     assert len(events) == 6
     assert [ev.recv_ts_ns for ev in events] == sorted(ev.recv_ts_ns for ev in events)
 
-    # Next day rollover + backup auto-compacts mixed hour-* + part-* into single compact-2026-12-20-0000.parquet
-    next_day = dt.datetime(2026, 12, 21, 0, 5, 0, tzinfo=dt.UTC)
+    # Next day rollover + backup auto-compacts mixed hour-* + part-* into single compact-YYYY-MM-DD-0000.parquet
+    next_day = dt.datetime.now(dt.UTC) + dt.timedelta(days=1)
     day_res = compact_closed_partitions(raw_dir, min_age_seconds=120.0, now_utc=next_day)
     assert len(day_res) == 1
     assert day_res[0].status == "compacted"
