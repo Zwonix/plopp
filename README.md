@@ -174,6 +174,43 @@ Compare measured `endpoint_rtt_ms` across VPS regions in `data/metadata.sqlite` 
 
 ---
 
+## Optional Gated Live Execution Test ($25 Cap, Post-Hoc Override)
+
+> **Isolation & Provenance Notice**: The recorder, `data/`, dashboard, and `research/` backtester remain 100% read-only. Installing core `[dev]` dependencies does **not** install any wallet or order-signing library. Live CLOB execution lives exclusively in `src/plopp/live/`, uses a separate SQLite ledger (`research_out/live_orders.sqlite`), and requires explicit post-hoc authorization documented in [docs/preregistration.md](docs/preregistration.md).
+
+### 1. Install Optional Live Extra
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[live]"
+```
+
+### 2. Configure Credentials in `.env` (Never Commit Keys)
+Set wallet credentials locally in `.env` (copy from `.env.example`):
+- `PLOPP_LIVE_PRIVATE_KEY`: Hex signing key (never stored in config/YAML or logs).
+- `PLOPP_LIVE_SIGNATURE_TYPE`: `0` (EOA MetaMask/hardware), `1` (Polymarket Proxy/Magic), or `2` (Gnosis Safe).
+- `PLOPP_LIVE_FUNDER`: Required funder/proxy address when `PLOPP_LIVE_SIGNATURE_TYPE` is `1` or `2`.
+
+### 3. Run Preflight & Dry-Run Before Arming
+Always verify geoblock (`blocked: false`), USDC balance, CLOB collateral allowance, and live 5-share minimum notional (`live_market_preview`) before submitting real orders:
+```powershell
+# 1. Read-only preflight (geoblock + USDC balance/allowance + live BTC 15m market rules)
+.\.venv\Scripts\python.exe -m plopp.cli live check
+
+# 2. Dry-run with full live feeds & zero real orders (recommended first run)
+#    Note: `strict_kelly` skips trades under Polymarket's 5-share minimum on a $25 bankroll;
+#    use `--sizing-mode fixed_min_test` for bounded ~$4.50-$5.00 live test trades.
+.\.venv\Scripts\python.exe -m plopp.cli live run --duration-hours 1 --sizing-mode fixed_min_test --fixed-stake-usd 4.50
+
+# 3. Armed real-money $25 capped test (ONLY when ready & primary verifications checked)
+.\.venv\Scripts\python.exe -m plopp.cli live run --duration-hours 18 --bankroll 25 --hard-cap-usd 25 --max-bet-usd 5 --max-daily-loss-usd 10 --sizing-mode fixed_min_test --fixed-stake-usd 4.50 --armed --i-accept-loss-of-funds
+
+# 4. Inspect cumulative spend/PnL or emergency-cancel all open orders
+.\.venv\Scripts\python.exe -m plopp.cli live status
+.\.venv\Scripts\python.exe -m plopp.cli live cancel-all
+```
+To trip the emergency file kill-switch at any time, create `research_out/LIVE_KILL_SWITCH` (or press `Ctrl+C`; shutdown automatically calls `cancel_all()`).
+
+---
+
 ## Documentation
 - [Pre-Registration Protocol (prereg-v1.1 / Amendment 2)](docs/preregistration.md)
 - [Phase 2 Research Report (Pilot)](docs/phase2_report.md)

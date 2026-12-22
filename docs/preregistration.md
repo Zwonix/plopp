@@ -192,3 +192,13 @@ Every deployment or configuration shift affecting live feed ingestion, timestamp
 | :--- | :--- | :--- | :--- | :--- |
 | `2026-12-15T22:42Z` – `2026-12-17T02:40:37Z` (incl. `c1061491`, `04959d0a` clean stop) | Pre-B2 (`v0` – `726f372`) | `eu-north-se-local` (Windows 11, `w32tm`) | Milestone 1 BTC 15m + Binance `BTCUSDT`; inline CLOB REST resyncs, per-item batch top-check, `5s` Parquet flush. | **No schema impact.** Exhibited spurious `book_integrity_mismatch` counts (`99.87%` of gaps), CLOB WS `recv_ts_ns` tails up to `29.9s`, and Windows `w32tm` drift probes (`>100ms` on ~19% of probes). Retain mechanical Amendment 1 §4 exclusions. |
 | `2026-12-17T02:41:46Z` – `2026-12-21T20:26Z` (runs `b07a74eb`, `ac214ba9`, `f0c66460`) | Phase B2 (`9ec7523`..`96412b8`) | `eu-north-se-local` (Windows 11, isolated dashboard subprocess + `plopp compact --watch`) | Deployed Phase B2 (`9d4567d`..`9ec7523`) plus lossless ZSTD compaction (`318e5a3`, `96412b8`) consolidating >`136k` part files into `203` verified Parquet files (`RECORDER-AFFECTING: NO`). Logged Dec 18–20 local sleep gap (`~96h`). | **Zero schema break.** Eliminated inline REST `recv_ts_ns` stalls; reduced file count by `>99%`. Remaining local QC degradation driven by Windows `w32tm` drift (`352/2141 > 100ms`). Archived in `plopp-local-win-pre-vps-20261215-20261221` prior to optional local disk cleanup. |
+
+---
+
+### Operational Provenance — Post-Hoc Live Test Exemption (`2026-12-22`, POST-HOC)
+
+- **User Decision (`2026-12-22`)**: User explicitly elected to override the strictly read-only repository charter and Phase 2 Promotion Gate (`N_eff <= 49` vs. `N_req = 4,900`, `promotion_eligible = False`, `PBO = 0.9286`, [docs/verification.md](verification.md) unchecked) to authorize building an **isolated, optional `$25` live execution package (`src/plopp/live/`)** (`plopp live`).
+- **Scientific & Data Separation Guarantees**:
+  1. All Phase 2 statistical conclusions remain strictly unchanged (`UNDERPOWERED (PILOT - insufficient sample)`, zero promoted strategy).
+  2. Core data-collection (`src/plopp/recorder.py`, `src/plopp/feeds/*`, `src/plopp/storage/*`, `requirements-lock.txt` Docker recorder stack) and research modules (`src/plopp/research/*`) remain **100% read-only** with zero wallet imports, zero signing code, and zero writes from `src/plopp/live/` into `data/`.
+  3. Live execution writes exclusively to `research_out/live_orders.sqlite`, defaults to `dry_run=True`, requires explicit risk confirmation (`--armed --i-accept-loss-of-funds`), and enforces a persistent hard `$25.00` capital/spend cap.

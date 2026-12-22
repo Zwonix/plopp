@@ -29,6 +29,9 @@ dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
 ]
+live = [
+    "py-clob-client>=0.34.6",
+]
 
 [project.scripts]
 plopp = "plopp.cli:main"
@@ -48,5 +51,5 @@ testpaths = ["tests"]
 python_version = "3.12"
 
 [[tool.mypy.overrides]]
-module = ["pyarrow", "pyarrow.*", "psutil"]
+module = ["pyarrow", "pyarrow.*", "psutil", "py_clob_client", "py_clob_client.*"]
 ignore_missing_imports = true

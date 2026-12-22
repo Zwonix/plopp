@@ -39,7 +39,7 @@ def test_cli_help_and_subcommands() -> None:
     """Verify Typer root --help and all subcommand --help routes succeed."""
     res = runner.invoke(app, ["--help"])
     assert res.exit_code == 0
-    for cmd in ("record", "quality-report", "dashboard", "replay", "backup", "compact", "restore-check", "shadow"):
+    for cmd in ("record", "quality-report", "dashboard", "replay", "backup", "compact", "restore-check", "shadow", "live"):
         assert cmd in res.stdout
         sub = runner.invoke(app, [cmd, "--help"])
         assert sub.exit_code == 0, f"{cmd} --help failed: {sub.output}"
@@ -94,3 +94,16 @@ def test_cli_shadow_dry_smoke_isolated(tmp_path: Path) -> None:
     assert "SHADOW_PAPER_ONLY" in res.stdout
     assert db_out.exists()
     assert rpt_out.exists()
+
+
+def test_cli_live_status_and_refuses_armed_without_ack(tmp_path: Path) -> None:
+    """Verify `plopp live status` and `--armed` refusal without `--i-accept-loss-of-funds`."""
+    db_out = tmp_path / "live_out" / "live_orders.sqlite"
+    st = runner.invoke(app, ["live", "status", "--db-out", str(db_out)])
+    assert st.exit_code == 0, st.output
+    assert '"present": false' in st.stdout
+
+    refused = runner.invoke(app, ["live", "run", "--armed", "--db-out", str(db_out)])
+    assert refused.exit_code == 2
+    assert "REFUSED" in refused.output
+

@@ -568,6 +568,19 @@ def shadow(
         raise typer.Exit(code=rc)
 
 
+@app.command(
+    "live",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True, "help_option_names": []},
+)
+def live(ctx: typer.Context) -> None:
+    """Isolated optional live execution controller ($25 capped, dry-run by default)."""
+    from plopp.live.executor import run_live_cli
+
+    rc = int(run_live_cli(list(ctx.args)))
+    if rc != 0:
+        raise typer.Exit(code=rc)
+
+
 def main() -> None:
     app()
 
