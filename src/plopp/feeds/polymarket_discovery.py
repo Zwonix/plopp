@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 import structlog
 
-from plopp.config import PolymarketConfig, effective_timeframes
+from plopp.config import PolymarketConfig, effective_assets, effective_timeframes
 from plopp.feeds.base import (
     is_transient_http_status,
     parse_finite_float,
@@ -30,6 +31,26 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 _TERMINAL_STATUSES = frozenset(("resolved", "voided_or_stale", "resolved_tie"))
+_ASSET_ALIASES: dict[str, tuple[str, ...]] = {
+    "btc": ("btc", "bitcoin"),
+    "eth": ("eth", "ethereum"),
+    "sol": ("sol", "solana"),
+    "xrp": ("xrp", "ripple"),
+}
+_ASSET_PATTERNS: dict[str, re.Pattern[str]] = {
+    asset: re.compile(
+        r"(?:^|[^a-z0-9])(?:" + "|".join(re.escape(a) for a in aliases) + r")(?:[^a-z0-9]|$)",
+        re.IGNORECASE,
+    )
+    for asset, aliases in _ASSET_ALIASES.items()
+}
+_SHORT_UPDOWN_SLUG_RE = re.compile(r"-updown-(?:5m|15m)-\d+$", re.IGNORECASE)
+_LONGER_HORIZON_HINT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(above|below|between|range|hit|reach|dip|hourly|daily|weekly|"
+    r"up[- ]or[- ]down|updown|price[- ]on|price[- ]of|close[- ]above|1h|4h|1d)(?:[^a-z0-9]|$)"
+    r"|\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\s*et\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -51,11 +72,13 @@ def compute_window_slugs(
     include_next: bool = True,
 ) -> list[tuple[int, str]]:
     """Return deterministic (start_ts, slug) candidates around the current window."""
+    asset_norm = asset.strip().lower()
+    tf_norm = timeframe.strip().lower()
     current_start = (now_s // interval_seconds) * interval_seconds
     starts = [current_start - interval_seconds, current_start]
     if include_next:
         starts.append(current_start + interval_seconds)
-    return [(ts, f"{asset}-updown-{timeframe}-{ts}") for ts in starts]
+    return [(ts, f"{asset_norm}-updown-{tf_norm}-{ts}") for ts in starts]
 
 
 def _parse_json_list(val: Any) -> list[Any]:
@@ -91,6 +114,92 @@ def _select_market(markets: list[Any], event_slug: Any) -> dict[str, Any]:
     if not isinstance(first, dict):
         raise TypeError(f"Expected market dict, got {type(first).__name__}")
     return first
+
+
+def _match_event_asset(text: str, allowed_assets: set[str]) -> str | None:
+    matched: list[str] = []
+    for asset in sorted(allowed_assets):
+        pat = _ASSET_PATTERNS.get(asset)
+        if pat is None:
+            pat = re.compile(
+                rf"(?:^|[^a-z0-9]){re.escape(asset)}(?:[^a-z0-9]|$)",
+                re.IGNORECASE,
+            )
+        if pat.search(text):
+            matched.append(asset)
+    return matched[0] if len(matched) == 1 else None
+
+
+def classify_longer_horizon_event(
+    event: dict[str, Any],
+    *,
+    allowed_assets: set[str],
+) -> tuple[str, str] | None:
+    """Classify a Gamma event as a longer-horizon crypto market (hourly/daily/above-X/range)."""
+    if not isinstance(event, dict) or not allowed_assets:
+        return None
+    markets = event.get("markets") or []
+    first_mkt = markets[0] if isinstance(markets, list) and markets and isinstance(markets[0], dict) else {}
+    slug = str(first_mkt.get("slug") or event.get("slug") or "").strip()
+    if _SHORT_UPDOWN_SLUG_RE.search(slug):
+        return None
+
+    text = " ".join(
+        str(x)
+        for x in (
+            slug,
+            event.get("slug"),
+            event.get("title"),
+            event.get("ticker"),
+            first_mkt.get("question"),
+        )
+        if x
+    )
+    asset = _match_event_asset(text, allowed_assets)
+    if asset is None or not _LONGER_HORIZON_HINT_RE.search(text):
+        return None
+
+    lower = text.lower()
+    recurrence = str(event.get("recurrence") or "").strip().lower()
+    if "-updown-1h-" in lower or "hourly" in lower or recurrence == "hourly" or re.search(
+        r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\s*et\b", lower
+    ):
+        return (asset, "1h")
+    if "-updown-4h-" in lower or re.search(r"(?:^|[^a-z0-9])4h(?:[^a-z0-9]|$)", lower):
+        return (asset, "4h")
+
+    start_ts = _parse_iso_ts(first_mkt.get("eventStartTime") or event.get("startTime"))
+    end_ts = _parse_iso_ts(first_mkt.get("endDate") or event.get("endDate"))
+    if start_ts is not None and end_ts is not None and end_ts > start_ts:
+        dur = end_ts - start_ts
+        if dur <= 5400.0:
+            return (asset, "1h")
+        if dur <= 21600.0:
+            return (asset, "4h")
+        if dur >= 5 * 86400.0:
+            return (asset, "7d")
+    if "weekly" in lower or recurrence == "weekly":
+        return (asset, "7d")
+    return (asset, "1d")
+
+
+def _expand_gamma_event_markets(event: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expand a multi-market Gamma event (e.g. strike ladder / range) into single-market items."""
+    markets = event.get("markets")
+    if not isinstance(markets, list) or len(markets) <= 1:
+        return [event]
+    expanded: list[dict[str, Any]] = []
+    for item in markets:
+        if not isinstance(item, dict):
+            continue
+        sub_slug = str(item.get("slug") or event.get("slug") or "").strip()
+        if not sub_slug:
+            continue
+        sub_event = dict(event)
+        sub_event["slug"] = sub_slug
+        sub_event["markets"] = [item]
+        expanded.append(sub_event)
+    return expanded or [event]
 
 
 def parse_gamma_event(event: dict[str, Any], asset: str, timeframe: str, recv_ts_ns: int) -> dict[str, Any]:
@@ -290,7 +399,7 @@ class PolymarketDiscovery:
         except TimeoutError:
             return self._stop_event.is_set()
 
-    async def _fetch_event_by_slug(self, slug: str) -> dict[str, Any] | None:
+    async def _fetch_gamma_json(self, *, params: dict[str, str], label: str) -> Any:
         url = f"{self._cfg.gamma_base_url.rstrip('/')}/events"
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
@@ -305,7 +414,7 @@ class PolymarketDiscovery:
             try:
                 async with self._session.get(
                     url,
-                    params={"slug": slug},
+                    params=params,
                     timeout=aiohttp.ClientTimeout(total=self._cfg.rest_timeout_seconds),
                 ) as resp:
                     if resp.status != 200:
@@ -322,7 +431,7 @@ class PolymarketDiscovery:
                                 )
                             log.warning(
                                 "gamma_fetch_retry",
-                                slug=slug,
+                                label=label,
                                 status=resp.status,
                                 attempt=attempt,
                                 delay_s=round(delay, 2),
@@ -332,21 +441,33 @@ class PolymarketDiscovery:
                                     return None
                                 continue
                             return None
-                        log.warning("gamma_fetch_non_200", slug=slug, status=resp.status)
+                        log.warning("gamma_fetch_non_200", label=label, status=resp.status)
                         return None
-                    data = await resp.json()
-                    if isinstance(data, list) and data and isinstance(data[0], dict):
-                        return data[0]
-                    return None
+                    return await resp.json()
             except (aiohttp.ClientError, OSError, TimeoutError, json.JSONDecodeError, ValueError, TypeError) as exc:
                 if attempt < max_attempts:
                     delay = 0.5 * (2 ** (attempt - 1))
-                    log.warning("gamma_fetch_error_retry", slug=slug, attempt=attempt, error=str(exc))
+                    log.warning("gamma_fetch_error_retry", label=label, attempt=attempt, error=str(exc))
                     if await self._sleep_interruptible(delay):
                         return None
                     continue
-                log.warning("gamma_fetch_error", slug=slug, error=str(exc))
+                log.warning("gamma_fetch_error", label=label, error=str(exc))
         return None
+
+    async def _fetch_event_by_slug(self, slug: str) -> dict[str, Any] | None:
+        data = await self._fetch_gamma_json(params={"slug": slug}, label=slug)
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return data[0]
+        return None
+
+    async def _fetch_longer_horizon_events(self) -> list[dict[str, Any]]:
+        data = await self._fetch_gamma_json(
+            params={"active": "true", "closed": "false", "tag_slug": "crypto", "limit": "100"},
+            label="longer_horizon",
+        )
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        return []
 
     async def _fetch_clob_fee_rate(self, token_id: str) -> float | None:
         url = f"{self._cfg.clob_base_url.rstrip('/')}/fee-rate"
@@ -528,33 +649,36 @@ class PolymarketDiscovery:
     async def discover_once(self) -> None:
         now_wall = time.time()
         now_s = int(now_wall)
+        assets = effective_assets(self._cfg)
         timeframes = effective_timeframes(self._cfg)
+        default_asset = assets[0]
+        default_tf = timeframes[0][0]
 
-        # Track slug -> (asset, timeframe) so simultaneous timeframes (e.g. 15m + 5m)
-        # do not overwrite each other's timeframe during discovery or resolution re-polling.
+        # Track slug -> (asset, timeframe) so simultaneous assets x timeframes (e.g. btc+eth x 15m+5m)
+        # do not overwrite each other's asset/timeframe during discovery or resolution re-polling.
         slug_targets: dict[str, tuple[str, str]] = {}
-        for tf, interval in timeframes:
-            current_start = (now_s // interval) * interval
-            seconds_to_next = (current_start + interval) - now_s
-            include_next = seconds_to_next <= self._cfg.pre_subscribe_lead_seconds
+        for asset in assets:
+            for tf, interval in timeframes:
+                current_start = (now_s // interval) * interval
+                seconds_to_next = (current_start + interval) - now_s
+                include_next = seconds_to_next <= self._cfg.pre_subscribe_lead_seconds
 
-            candidates = compute_window_slugs(
-                now_s=now_s,
-                asset=self._cfg.asset,
-                timeframe=tf,
-                interval_seconds=interval,
-                include_next=include_next,
-            )
-            for _, slug in candidates:
-                known = self._known_markets.get(slug)
-                if known is not None and self._is_fully_settled(known):
-                    continue
-                slug_targets.setdefault(slug, (self._cfg.asset, tf))
+                candidates = compute_window_slugs(
+                    now_s=now_s,
+                    asset=asset,
+                    timeframe=tf,
+                    interval_seconds=interval,
+                    include_next=include_next,
+                )
+                for _, slug in candidates:
+                    known = self._known_markets.get(slug)
+                    if known is not None and self._is_fully_settled(known):
+                        continue
+                    slug_targets.setdefault(slug, (asset, tf))
 
         # Re-poll known unresolved markets respecting resolution_poll_seconds and expiry age limit
         now_mono = time.monotonic()
         max_poll_age_s = max(0.0, self._cfg.max_unresolved_poll_hours * 3600.0)
-        default_tf = timeframes[0][0]
         for slug, m in list(self._known_markets.items()):
             if m.get("winning_outcome") is not None or slug in slug_targets:
                 continue
@@ -574,17 +698,45 @@ class PolymarketDiscovery:
                 continue
             self._last_resolution_poll[slug] = now_mono
             slug_targets[slug] = (
-                str(m.get("asset") or self._cfg.asset),
+                str(m.get("asset") or default_asset),
                 str(m.get("timeframe") or default_tf),
             )
+
+        events_to_process: list[tuple[str, str, str, dict[str, Any]]] = []
+        for slug, (asset, tf) in slug_targets.items():
+            ev = await self._fetch_event_by_slug(slug)
+            if ev is not None:
+                events_to_process.append((slug, asset, tf, ev))
+
+        if self._cfg.enable_longer_horizon_discovery:
+            allowed_assets = set(assets)
+            seen_lh_slugs = set(slug_targets.keys())
+            for raw_ev in await self._fetch_longer_horizon_events():
+                for sub_ev in _expand_gamma_event_markets(raw_ev):
+                    classified = classify_longer_horizon_event(
+                        sub_ev, allowed_assets=allowed_assets
+                    )
+                    if classified is None:
+                        continue
+                    lh_asset, lh_tf = classified
+                    sub_markets = sub_ev.get("markets") or []
+                    sub_slug = str(
+                        (sub_markets[0].get("slug") if sub_markets and isinstance(sub_markets[0], dict) else None)
+                        or sub_ev.get("slug")
+                        or ""
+                    ).strip()
+                    if not sub_slug or sub_slug in seen_lh_slugs:
+                        continue
+                    known = self._known_markets.get(sub_slug)
+                    if known is not None and self._is_fully_settled(known):
+                        continue
+                    seen_lh_slugs.add(sub_slug)
+                    events_to_process.append((sub_slug, lh_asset, lh_tf, sub_ev))
 
         new_active: dict[str, ActiveTokenMeta] = {}
         active_slugs: set[str] = set()
 
-        for slug, (asset, tf) in slug_targets.items():
-            ev = await self._fetch_event_by_slug(slug)
-            if ev is None:
-                continue
+        for slug, asset, tf, ev in events_to_process:
             recv_ts_ns, mono_ns = now_ns()
             try:
                 parsed = parse_gamma_event(ev, asset, tf, recv_ts_ns)

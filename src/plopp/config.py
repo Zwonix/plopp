@@ -33,7 +33,19 @@ _TIMEFRAME_RE = re.compile(r"^(\d+)([mhd])$")
 _VALID_COMPRESSION = frozenset({"zstd", "snappy", "gzip", "brotli", "lz4", "none"})
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "WARN", "ERROR", "CRITICAL"})
 _VALID_LOG_FORMATS = frozenset({"console", "json"})
-_NESTED_SECTIONS = frozenset({"polymarket", "binance", "storage", "telemetry", "alerts"})
+_NESTED_SECTIONS = frozenset(
+    {
+        "polymarket",
+        "binance",
+        "coinbase",
+        "kraken",
+        "oracle",
+        "deribit",
+        "storage",
+        "telemetry",
+        "alerts",
+    }
+)
 
 
 def _require_non_empty(value: str, field_name: str) -> str:
@@ -70,6 +82,25 @@ def _require_finite_non_negative(value: float, field_name: str) -> float:
     return value
 
 
+def _validate_string_list(
+    values: list[str],
+    field_name: str,
+    *,
+    case: str = "preserve",
+) -> list[str]:
+    if not values:
+        raise ValueError(f"{field_name} must contain at least one entry")
+    cleaned: list[str] = []
+    for item in values:
+        norm = _require_non_empty(item, f"{field_name}[]")
+        if case == "lower":
+            norm = norm.lower()
+        elif case == "upper":
+            norm = norm.upper()
+        cleaned.append(norm)
+    return cleaned
+
+
 def timeframe_to_seconds(timeframe: str) -> int:
     """Convert a timeframe string (e.g. '5m', '15m', '1h', '4h', '1d') to seconds."""
     if not isinstance(timeframe, str):
@@ -91,9 +122,11 @@ class PolymarketConfig(BaseModel):
     clob_base_url: str = "https://clob.polymarket.com"
     clob_ws_url: str = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
     asset: str = "btc"
+    assets: list[str] = Field(default_factory=lambda: ["btc"], min_length=1)
     timeframe: str = "15m"
     interval_seconds: int = Field(default=900, ge=1)
     timeframes: list[str] = Field(default_factory=lambda: ["15m"], min_length=1)
+    enable_longer_horizon_discovery: bool = False
     discovery_poll_seconds: float = Field(default=15.0, gt=0.0)
     pre_subscribe_lead_seconds: float = Field(default=120.0, ge=0.0)
     post_expiry_grace_seconds: float = Field(default=90.0, ge=0.0)
@@ -120,6 +153,11 @@ class PolymarketConfig(BaseModel):
     @classmethod
     def _validate_asset(cls, v: str) -> str:
         return _require_non_empty(v, "asset").lower()
+
+    @field_validator("assets")
+    @classmethod
+    def _validate_assets(cls, v: list[str]) -> list[str]:
+        return _validate_string_list(v, "assets", case="lower")
 
     @field_validator("timeframe")
     @classmethod
@@ -171,6 +209,21 @@ class PolymarketConfig(BaseModel):
         return self
 
 
+def effective_assets(cfg: PolymarketConfig) -> list[str]:
+    """Resolve configured assets into deduplicated lowercase asset slugs."""
+    use_list = "assets" in cfg.model_fields_set or cfg.assets != ["btc"]
+    raw_assets = cfg.assets if (use_list and cfg.assets) else [cfg.asset]
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for item in raw_assets:
+        norm = _require_non_empty(item, "asset").lower()
+        if norm not in seen:
+            seen.add(norm)
+            resolved.append(norm)
+    return resolved
+
+
 def effective_timeframes(cfg: PolymarketConfig) -> list[tuple[str, int]]:
     """Resolve configured timeframes into deduplicated (timeframe, interval_seconds) pairs."""
     use_list = "timeframes" in cfg.model_fields_set or cfg.timeframes != ["15m"]
@@ -191,6 +244,7 @@ class BinanceConfig(BaseModel):
     rest_base_url: str = "https://api.binance.com"
     ws_base_url: str = "wss://stream.binance.com:9443"
     symbol: str = "BTCUSDT"
+    symbols: list[str] = Field(default_factory=lambda: ["BTCUSDT"], min_length=1)
     depth_limit: int = Field(default=1000, ge=1)
     top_n_levels: int = Field(default=20, ge=1)
     snapshot_emit_interval_seconds: float = Field(default=5.0, gt=0.0)
@@ -212,11 +266,153 @@ class BinanceConfig(BaseModel):
     def _validate_symbol(cls, v: str) -> str:
         return _require_non_empty(v, "symbol")
 
+    @field_validator("symbols")
+    @classmethod
+    def _validate_symbols(cls, v: list[str]) -> list[str]:
+        return _validate_string_list(v, "symbols", case="upper")
+
     @field_validator(
         "snapshot_emit_interval_seconds",
         "heartbeat_timeout_seconds",
         "rest_timeout_seconds",
     )
+    @classmethod
+    def _validate_positive_floats(cls, v: float, info: Any) -> float:
+        return _require_finite_positive(v, info.field_name)
+
+
+def effective_symbols(cfg: BinanceConfig) -> list[str]:
+    """Resolve configured Binance symbols into deduplicated uppercase symbol strings."""
+    use_list = "symbols" in cfg.model_fields_set or cfg.symbols != ["BTCUSDT"]
+    raw_symbols = cfg.symbols if (use_list and cfg.symbols) else [cfg.symbol]
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for sym in raw_symbols:
+        norm = _require_non_empty(sym, "symbol").upper()
+        if norm not in seen:
+            seen.add(norm)
+            resolved.append(norm)
+    return resolved
+
+
+class CoinbaseConfig(BaseModel):
+    """Dormant read-only configuration for Coinbase public spot market data (Milestone 2)."""
+
+    enabled: bool = False
+    rest_base_url: str = "https://api.exchange.coinbase.com"
+    ws_base_url: str = "wss://ws-feed.exchange.coinbase.com"
+    products: list[str] = Field(default_factory=lambda: ["BTC-USD", "ETH-USD"], min_length=1)
+    heartbeat_timeout_seconds: float = Field(default=20.0, gt=0.0)
+    rest_timeout_seconds: float = Field(default=10.0, gt=0.0)
+
+    @field_validator("rest_base_url")
+    @classmethod
+    def _validate_rest_url(cls, v: str) -> str:
+        return _require_url_scheme(v, ("http://", "https://"), "rest_base_url")
+
+    @field_validator("ws_base_url")
+    @classmethod
+    def _validate_ws_url(cls, v: str) -> str:
+        return _require_url_scheme(v, ("ws://", "wss://"), "ws_base_url")
+
+    @field_validator("products")
+    @classmethod
+    def _validate_products(cls, v: list[str]) -> list[str]:
+        return _validate_string_list(v, "products", case="upper")
+
+    @field_validator("heartbeat_timeout_seconds", "rest_timeout_seconds")
+    @classmethod
+    def _validate_positive_floats(cls, v: float, info: Any) -> float:
+        return _require_finite_positive(v, info.field_name)
+
+
+class KrakenConfig(BaseModel):
+    """Dormant read-only configuration for Kraken public spot market data (Milestone 2)."""
+
+    enabled: bool = False
+    rest_base_url: str = "https://api.kraken.com"
+    ws_base_url: str = "wss://ws.kraken.com/v2"
+    pairs: list[str] = Field(default_factory=lambda: ["BTC/USD", "ETH/USD"], min_length=1)
+    depth_limit: int = Field(default=25, ge=1)
+    heartbeat_timeout_seconds: float = Field(default=20.0, gt=0.0)
+    rest_timeout_seconds: float = Field(default=10.0, gt=0.0)
+
+    @field_validator("rest_base_url")
+    @classmethod
+    def _validate_rest_url(cls, v: str) -> str:
+        return _require_url_scheme(v, ("http://", "https://"), "rest_base_url")
+
+    @field_validator("ws_base_url")
+    @classmethod
+    def _validate_ws_url(cls, v: str) -> str:
+        return _require_url_scheme(v, ("ws://", "wss://"), "ws_base_url")
+
+    @field_validator("pairs")
+    @classmethod
+    def _validate_pairs(cls, v: list[str]) -> list[str]:
+        return _validate_string_list(v, "pairs", case="upper")
+
+    @field_validator("heartbeat_timeout_seconds", "rest_timeout_seconds")
+    @classmethod
+    def _validate_positive_floats(cls, v: float, info: Any) -> float:
+        return _require_finite_positive(v, info.field_name)
+
+
+class OracleConfig(BaseModel):
+    """Dormant read-only configuration for Chainlink / proxy oracle reference feeds (Milestone 2)."""
+
+    enabled: bool = False
+    is_proxy: bool = True
+    source_name: str = "chainlink_proxy"
+    endpoint_url: str = ""
+    assets: list[str] = Field(default_factory=lambda: ["btc", "eth"], min_length=1)
+    poll_interval_seconds: float = Field(default=5.0, gt=0.0)
+    rest_timeout_seconds: float = Field(default=10.0, gt=0.0)
+
+    @field_validator("source_name")
+    @classmethod
+    def _validate_source_name(cls, v: str) -> str:
+        return _require_non_empty(v, "source_name").lower()
+
+    @field_validator("endpoint_url")
+    @classmethod
+    def _validate_endpoint_url(cls, v: str) -> str:
+        return _require_url_scheme(
+            v, ("http://", "https://", "ws://", "wss://"), "endpoint_url", allow_empty=True
+        )
+
+    @field_validator("assets")
+    @classmethod
+    def _validate_assets(cls, v: list[str]) -> list[str]:
+        return _validate_string_list(v, "assets", case="lower")
+
+    @field_validator("poll_interval_seconds", "rest_timeout_seconds")
+    @classmethod
+    def _validate_positive_floats(cls, v: float, info: Any) -> float:
+        return _require_finite_positive(v, info.field_name)
+
+
+class DeribitConfig(BaseModel):
+    """Dormant read-only configuration for Deribit public derivatives/options context (Milestone 2)."""
+
+    enabled: bool = False
+    rest_base_url: str = "https://www.deribit.com/api/v2"
+    currencies: list[str] = Field(default_factory=lambda: ["BTC", "ETH"], min_length=1)
+    poll_interval_seconds: float = Field(default=60.0, gt=0.0)
+    rest_timeout_seconds: float = Field(default=10.0, gt=0.0)
+
+    @field_validator("rest_base_url")
+    @classmethod
+    def _validate_rest_url(cls, v: str) -> str:
+        return _require_url_scheme(v, ("http://", "https://"), "rest_base_url")
+
+    @field_validator("currencies")
+    @classmethod
+    def _validate_currencies(cls, v: list[str]) -> list[str]:
+        return _validate_string_list(v, "currencies", case="upper")
+
+    @field_validator("poll_interval_seconds", "rest_timeout_seconds")
     @classmethod
     def _validate_positive_floats(cls, v: float, info: Any) -> float:
         return _require_finite_positive(v, info.field_name)
@@ -384,6 +580,10 @@ class AppConfig(BaseSettings):
 
     polymarket: PolymarketConfig = Field(default_factory=PolymarketConfig)
     binance: BinanceConfig = Field(default_factory=BinanceConfig)
+    coinbase: CoinbaseConfig = Field(default_factory=CoinbaseConfig)
+    kraken: KrakenConfig = Field(default_factory=KrakenConfig)
+    oracle: OracleConfig = Field(default_factory=OracleConfig)
+    deribit: DeribitConfig = Field(default_factory=DeribitConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
