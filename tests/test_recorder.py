@@ -91,3 +91,46 @@ async def test_alert_manager_cooldown_scoping() -> None:
     assert "clock_drift:sntp" in mgr._last_sent
     assert mgr._should_send("clock_drift:chronyc") is False
     assert mgr._should_send("clock_drift:other") is True
+
+
+def test_build_optional_feeds_dormant_by_default_and_enabled_when_configured(tmp_data_dir: Path) -> None:
+    """Milestone 2 optional feeds remain completely dormant unless explicitly enabled."""
+    import aiohttp
+
+    from plopp.config import CoinbaseConfig, DeribitConfig, KrakenConfig, OracleConfig
+    from plopp.storage.metadata_db import MetadataDB
+    from plopp.storage.parquet_writer import ParquetBatchWriter
+
+    cfg_default = AppConfig(data_dir=tmp_data_dir, metadata_db_path=tmp_data_dir / "meta.sqlite")
+    orch_default = RecorderOrchestrator(cfg_default, enable_dashboard=False)
+
+    async def _run_check() -> None:
+        db = MetadataDB(tmp_data_dir / "meta.sqlite")
+        await db.connect()
+        writer = ParquetBatchWriter(tmp_data_dir / "raw", cfg_default.storage, db=db)
+        try:
+            async with aiohttp.ClientSession() as session:
+                dormant = orch_default._build_optional_feeds(session=session, db=db, writer=writer)
+                assert dormant == []
+
+                cfg_enabled = AppConfig(
+                    data_dir=tmp_data_dir,
+                    metadata_db_path=tmp_data_dir / "meta.sqlite",
+                    coinbase=CoinbaseConfig(enabled=True),
+                    kraken=KrakenConfig(enabled=True),
+                    oracle=OracleConfig(enabled=True),
+                    deribit=DeribitConfig(enabled=True),
+                )
+                orch_enabled = RecorderOrchestrator(cfg_enabled, enable_dashboard=False)
+                enabled = orch_enabled._build_optional_feeds(session=session, db=db, writer=writer)
+                assert [name for name, _ in enabled] == [
+                    "coinbase-spot",
+                    "kraken-spot",
+                    "resolution-oracle",
+                    "deribit-context",
+                ]
+        finally:
+            await writer.close()
+            await db.close()
+
+    asyncio.run(_run_check())

@@ -599,5 +599,8 @@ Configured in `src/plopp/research/shadow.py` with `PRAGMA journal_mode=WAL`, `PR
   - `polymarket.assets` + `polymarket.timeframes` (`effective_assets()` x `effective_timeframes()`): concurrent multi-asset (`btc`, `eth`) and multi-timeframe (`5m`, `15m`) deterministic slug discovery without slug collisions.
   - `polymarket.enable_longer_horizon_discovery`: optional Gamma `/events` query (`tag_slug=crypto`) classifying BTC/ETH hourly (`1h`), 4h (`4h`), daily (`1d`), weekly (`7d`), and above-X / price-range markets.
   - `binance.symbols` (`effective_symbols()`): combined `/stream?streams=...` subscription with isolated per-symbol `BinanceOrderBook`, per-symbol REST `/api/v3/depth` snapshots/backoffs, and per-symbol `aggTrade` gap tracking.
-- **Dormant Milestone 2 config schemas (`enabled: false` by default in `src/plopp/config.py`)**:
-  - `CoinbaseConfig` (`coinbase_*`), `KrakenConfig` (`kraken_*`), `OracleConfig` (`oracle_*`, `is_proxy: true`), and `DeribitConfig` (`deribit_options` / `derivatives_*`).
+- **Dormant Milestone 2 config schemas (`enabled: false` by default in `src/plopp/config.py`, tables registered in `src/plopp/storage/schemas.py` and wired into `RecorderOrchestrator._build_optional_feeds`)**:
+  - `CoinbaseConfig` (`source=coinbase`): `coinbase_book_snapshots` (`bids`, `asks`, `best_bid`, `best_ask`, `mid_price`, `spread`), `coinbase_trades` (`trade_id`, `sequence`, `side`, `price`, `size`).
+  - `KrakenConfig` (`source=kraken`): `kraken_book_snapshots` (`checksum` CRC32, `bids`, `asks`, `best_bid`, `best_ask`, `mid_price`, `spread`), `kraken_trades` (`trade_id`, `side`, `ord_type`, `price`, `size`).
+  - `OracleConfig` (`source=oracle`): `oracle_ticks` (`asset`, `source`, `feed_kind`, `is_proxy`, `spot_price`, `twap_60s`, `cadence_ms`).
+  - `DeribitConfig` (`source=deribit`): `deribit_options_chain` (`currency`, `instrument_name`, `expiry_ts_ms`, `strike`, `option_type`, `mark_iv`, `mark_price`, `bid_price`, `ask_price`, `open_interest`), `deribit_perp_context` (`mark_price`, `index_price`, `open_interest`, `funding_8h`, `current_funding`, `dvol`).

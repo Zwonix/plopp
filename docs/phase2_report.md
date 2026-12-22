@@ -6,8 +6,8 @@
 
 - **Generated (UTC)**: 2026-12-21
 - **Pre-Registration Reference**: [docs/preregistration.md](preregistration.md) (`prereg-v1.2`, freeze cutoff `T_freeze = 2026-12-16T21:00:00Z`)
-- **Code Commit (Latest Research Run)**: `c033645` (discovery freeze `cccbf93`)
-- **Global Trial Counter (`research_out/experiments.sqlite`)**: `58` trials executed (`18` R1 + baselines, `9` R2, `7` R3, `24` R4 queue/rebate runs — all `PILOT - insufficient sample`)
+- **Code Commit (Latest Research Run)**: `0b1576c` (discovery freeze `cccbf93`)
+- **Global Trial Counter (`research_out/experiments.sqlite`)**: `90` trials executed (`18` R1 + baselines, `9` R2, `7` R3, `24` R4, `3` Modules A/B/D, `7` Module G, `1` Track B R5 placeholder, `21` Sensitivity/Adaptivity/Feasibility — all `PILOT - insufficient sample`)
 - **Scope**: Read-only offline replay simulation only. Zero live trading, zero private keys, zero wallet integration.
 
 ---
@@ -216,3 +216,47 @@ On the frozen ~22.5h discovery set (`61` BTC 15m markets total; `49` included, `
 
 - **Svenska**: Passiv market-making visar en tydlig och konsekvent **adverse selection** på samtliga fyra strategier: varje gång vår limitorder fylls tappar positionen omedelbart värde (`-3,3` till `-4,2 pp` inom `1s`), vinstfrekvensen på fyllda ordrar är bara `30%`–`36,4%` jämfört med `80%`–`100%` på missade ordrar (`adverse_selection_gap = -26,6` till `-32,5 pp`), och två av tre kronologiska block är kraftigt negativa (`-21%` till `-61%`). Punktestimatet dras ensamt upp av några få tidiga fyllningar (`N_eff <= 11`, `95% CI` från `-83%` till `+321%`, `DSR <= 0,027`). Dessutom saknas `polymarket_book_deltas` i den rensade lokala cachen, vilket underskattar orderköer vid stillastående priser.
 - **English**: Passive maker quoting displays clear **adverse selection** across every tested variant: post-fill `1s` markouts are uniformly negative (`-3.34` to `-4.17 pp`), filled quotes win only `30.0%`–`36.4%` vs. `80.0%`–`100.0%` on missed quotes (`-26.60` to `-32.47 pp` adverse selection gap), and `2` of `3` discovery blocks lose `-21%` to `-61%`. Even with spot-jump cancel filtering (`R4-SPOT-CANCEL`, cancelling `8/14` quotes), `1s` markout remains `-4.17 pp` (`-26.60 pp` resolution gap) because Polymarket quotes reprice fast enough relative to our `~65 ms` baseline latency. Re-evaluating maker queue competition once `polymarket_book_deltas` are captured continuously on the VPS is required before any Phase 3 maker consideration.
+
+---
+
+## 9. Analysis Modules A, B, D & G (`PILOT - insufficient sample`, Frozen Discovery `<= T_freeze`)
+
+### 9.1 Module A — Latency & Lead-Lag (`MOD-A-LEADLAG`, Trial `59`)
+- **Sample**: `48 / 61` included windows (`13` excluded; `1,722,768` grid obs at `25 ms` step / `250 ms` return window; `N_eff = 48` vs `N_req = 4,900`).
+- **Peak Spot -> Poly Mid Correlation**: `-250 ms` (`pooled_corr = 0.03737`); positive-lag peak `+25 ms` (`corr = 0.02903`, `trade_repricing_lag = +250 ms`, `corr = 0.14745`).
+- **Latency Comparison vs Costs**: Measured CLOB RTT `p50 = 65.41 ms`, `p95 = 115.38 ms` (+ `50 ms` reaction = `115.4 ms` / `165.4 ms`) vs estimated taker cost `1.30 pp` -> net capture **`-0.60 pp`**.
+- **Conclusion (`is_exploitable_non_colocated = False`)**: Lead-lag arbitrage is **not** structurally exploitable by a non-colocated participant.
+
+### 9.2 Module B — Oracle Basis (`MOD-B-BASIS`, Trial `60`)
+- **Data Mode**: **`proxy`** (`direct_chainlink_rtds_available = False`; compares Binance `BTCUSDT` close / 60s TWAP proxy vs official Chainlink `winning_outcome`).
+- **Basis Spread**: `spot_close - strike` mean `$36.62` (`std $167.51`, `8.30 bps`); `binance_twap_60s - spot_close` mean `$3.95` (`std $20.55`, `0.89 bps`).
+- **Outcome Flip Rate**: Overall **`7 / 48` (`14.58%`**, Wilson 95% CI `[7.25%, 27.17%]`). Near strike: **`7 / 10` (`70.0%`**, CI `[39.7%, 89.2%]`) when `|spot - strike| <= 10 bps`, and `7 / 26` (`26.9%`, CI `[13.7%, 46.1%]`) within `<= 25 bps`. **Direct Chainlink RTDS recording is critical before near-strike execution.**
+
+### 9.3 Module D — Liquidity & Capacity Survey (`MOD-D-LIQ`, Trial `61`)
+
+| Horizon (`T`) | Valid / Invalid / One-Sided | Median Spread (`Up`) | Depth `<=1c` (`p50`) | Depth `<=2c` (`p50`) | Depth `<=5c` (`p50`) | Max Cap `<1 pp` (`p50`) | Trades/Min (`p50` Size) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| `750s` | `49 / 12 / 0` | `0.01 pp` | `$1,210.69` | `$3,536.80` | `$11,115.22` | `$2,553.03` | `61.7` (`6.58` sh / `$3.60`) |
+| `300s` | `48 / 12 / 1` | `0.01 pp` | `$810.63` | `$3,341.85` | `$9,982.74` | `$1,545.31` | `68.5` (`9.00` sh / `$3.80`) |
+| `180s` | `42 / 12 / 7` | `0.01 pp` | `$1,039.59` | `$3,264.64` | `$10,620.59` | `$1,825.19` | `98.1` (`7.00` sh / `$4.40`) |
+| `60s` | `17 / 11 / 33` | `0.01 pp` | `$166.31` | `$514.08` | `$2,003.28` | **`$315.00`** | `287.8` (`7.58` sh / `$4.65`) |
+| `30s` | `4 / 11 / 46` | `0.01 pp` | `$553.66` | `$1,617.26` | `$5,372.49` | `$879.30` | `311.7` (`7.00` sh / `$4.65`) |
+
+### 9.4 Module G / R8 — Volatility Seasonality & Multiple-Testing Registry (`G-01`..`G-07`, Trials `62`–`68`)
+- Across `M = 7` pre-registered hypotheses (`59` non-overlapping 15m blocks; overall median 15m RV `32.10 bps`, `23:30–00:30 UTC` `45.57 bps`, `01:00–06:59 UTC` `30.54 bps`):
+  - Lowest raw Kruskal-Wallis `p` was `G-01` (`raw_p = 0.0266`), which adjusts to **`bonferroni_p = 0.1860`** and **`bh_fdr_q = 0.1860`** (**`0` significant findings** after correction). All uncorrected patterns remain suppressed.
+
+---
+
+## 10. Track B / R5 Status & Milestone 2 Readiness (Trial `69`)
+- `run_r5.py` executed against the frozen discovery DB returned `status: "no_deribit_or_range_markets"` (`0` Deribit option rows, `0` longer-horizon range markets before `T_freeze`). Milestone 2 feeds (`CoinbaseSpotFeed`, `KrakenSpotFeed`, `ResolutionOracleFeed`, `DeribitContextFeed`, multi-asset `ETH`) are implemented and **dormant by default** pending VPS deployment & provenance updates.
+
+---
+
+## 11. Adaptivity, Sensitivity Grid & `$25` Real-Capital Feasibility (Trials `70`–`90`)
+- **Promotion Gate #1 (`Pessimistic Corner`: `2x p95 = 230.76 ms`, `1.5x` fee, `1.5x` slippage)**: **`FAILED`** (`15` trades, `+9.14%` point ROI, **`95% CI [-46.32%, +116.75%]`**, `DSR = 0.0099`, `block_rois = [+1.02, +0.02, -0.33]`, **`block_stable = False`**).
+- **Overfitting & Adaptivity**: `CSCV PBO` (`70` combinations across `4` candidates) = **`0.9286`** (`92.9%` overfitting probability). `BayesianThompsonAllocator` scored `+$51.22` (`Sharpe 0.2252`) vs static `equal_weight` `+$53.52` (`Sharpe 0.2354`, `helps_out_of_sample = False`) -> dynamic allocator **rejected**. `CusumDriftDetector` + `RollingLossMonitor` fired `alert = True` (`rolling_brier_diff = +0.0315` worse than market).
+- **`$25` vs `$100`+ Real-Capital CLOB Feasibility (`min_order_size = 5` shares, `0.25x` Kelly, `50%` shrink, `10%` max bet cap, `5%` CLOB taker rate + `1c` spread)**:
+  - **`$25` bankroll (`max_bet = $2.50`)**: Only `5 / 9` price buckets (`0.10–0.50`) clear the `10%` single-bet cap (`0.60–0.90` require `$3.00–$4.50` min order -> impossible). Even at `p = 0.50`, `0.25x` Kelly requires **`+42.1 pp` raw edge above mid (`p_model >= 0.921`)** just to buy `5` shares!
+  - **`$100` / `$250` / `$1,000` bankrolls**: All `9 / 9` buckets clear the `10%` cap; required raw edge above mid at `p = 0.50` drops to `+13.15 pp` (`$100`), `+7.36 pp` (`$250`), and `+4.47 pp` (`$1,000`).
+  - **Bottom Line for `$25` Real Money in ~18h**: **STRUCTURAL + STATISTICAL NO-GO** under disciplined sizing — zero strategy passes Phase 2 discovery (`PBO = 0.93`, `Gate #1 = False`, `N_eff <= 49 / 4,900`, `70%` proxy basis flip within `10 bps` of strike), and `$25` cannot clear Polymarket's `5-share` minimum without violating Kelly caps. Use `plopp shadow --bankroll 25 --duration-hours 18` strictly as a **read-only live-feed diagnostic**.

@@ -22,6 +22,10 @@ from plopp.config import AppConfig
 from plopp.dashboard.live_state import LiveStateHub
 from plopp.dashboard.quality import create_dashboard_app
 from plopp.feeds.binance_spot import BinanceSpotFeed
+from plopp.feeds.coinbase_spot import CoinbaseSpotConfig, CoinbaseSpotFeed
+from plopp.feeds.deribit_options import DeribitContextConfig, DeribitContextFeed
+from plopp.feeds.kraken_spot import KrakenSpotConfig, KrakenSpotFeed
+from plopp.feeds.oracle_feed import OracleFeedConfig, ResolutionOracleFeed
 from plopp.feeds.polymarket_clob import PolymarketClobFeed
 from plopp.feeds.polymarket_discovery import PolymarketDiscovery
 from plopp.storage.metadata_db import MetadataDB
@@ -488,6 +492,97 @@ class RecorderOrchestrator:
 
         return None
 
+    def _build_optional_feeds(
+        self,
+        *,
+        session: aiohttp.ClientSession,
+        db: MetadataDB,
+        writer: ParquetBatchWriter,
+        live_state: LiveStateHub | None = None,
+    ) -> list[tuple[str, Any]]:
+        """Instantiate Milestone 2 auxiliary public feeds strictly when explicitly enabled."""
+        built: list[tuple[str, Any]] = []
+        if self._cfg.coinbase.enabled:
+            built.append(
+                (
+                    "coinbase-spot",
+                    CoinbaseSpotFeed(
+                        config=CoinbaseSpotConfig(
+                            ws_url=self._cfg.coinbase.ws_base_url,
+                            rest_base_url=self._cfg.coinbase.rest_base_url,
+                            products=list(self._cfg.coinbase.products),
+                            heartbeat_timeout_seconds=self._cfg.coinbase.heartbeat_timeout_seconds,
+                            rest_timeout_seconds=self._cfg.coinbase.rest_timeout_seconds,
+                        ),
+                        session=session,
+                        db=db,
+                        writer=writer,
+                        live_state=live_state,
+                    ),
+                )
+            )
+        if self._cfg.kraken.enabled:
+            built.append(
+                (
+                    "kraken-spot",
+                    KrakenSpotFeed(
+                        config=KrakenSpotConfig(
+                            ws_url=self._cfg.kraken.ws_base_url,
+                            symbols=list(self._cfg.kraken.pairs),
+                            book_depth=self._cfg.kraken.depth_limit,
+                            heartbeat_timeout_seconds=self._cfg.kraken.heartbeat_timeout_seconds,
+                        ),
+                        session=session,
+                        db=db,
+                        writer=writer,
+                        live_state=live_state,
+                    ),
+                )
+            )
+        if self._cfg.oracle.enabled:
+            ep = self._cfg.oracle.endpoint_url.strip()
+            rtds_ws = (
+                ep if ep.lower().startswith(("ws://", "wss://")) else "wss://ws-live-data.polymarket.com"
+            )
+            built.append(
+                (
+                    "resolution-oracle",
+                    ResolutionOracleFeed(
+                        config=OracleFeedConfig(
+                            rtds_ws_url=rtds_ws,
+                            assets=[a.upper() for a in self._cfg.oracle.assets],
+                            proxy_poll_interval_seconds=self._cfg.oracle.poll_interval_seconds,
+                            rest_timeout_seconds=self._cfg.oracle.rest_timeout_seconds,
+                            proxy_fallback_enabled=self._cfg.oracle.is_proxy,
+                        ),
+                        session=session,
+                        db=db,
+                        writer=writer,
+                        live_state=live_state,
+                    ),
+                )
+            )
+        if self._cfg.deribit.enabled:
+            currencies = [c.upper() for c in self._cfg.deribit.currencies]
+            built.append(
+                (
+                    "deribit-context",
+                    DeribitContextFeed(
+                        config=DeribitContextConfig(
+                            base_url=self._cfg.deribit.rest_base_url,
+                            currencies=currencies,
+                            perp_instruments=[f"{c}-PERPETUAL" for c in currencies],
+                            poll_interval_seconds=self._cfg.deribit.poll_interval_seconds,
+                            rest_timeout_seconds=self._cfg.deribit.rest_timeout_seconds,
+                        ),
+                        session=session,
+                        db=db,
+                        writer=writer,
+                    ),
+                )
+            )
+        return built
+
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
         restore_signals = self._install_signal_handlers(loop)
@@ -571,7 +666,14 @@ class RecorderOrchestrator:
                     writer=writer,
                     live_state=live_state,
                 )
-                stop_targets.extend([discovery, clob_feed, binance_feed])
+                optional_feeds = self._build_optional_feeds(
+                    session=session,
+                    db=db,
+                    writer=writer,
+                    live_state=live_state,
+                )
+                monitored_feeds: list[Any] = [clob_feed, binance_feed, *[f for _name, f in optional_feeds]]
+                stop_targets.extend([discovery, *monitored_feeds])
                 live_state.attach(
                     clob_feed=clob_feed,
                     binance_feed=binance_feed,
@@ -607,6 +709,7 @@ class RecorderOrchestrator:
                     asyncio.create_task(discovery.run(), name="polymarket-discovery"),
                     asyncio.create_task(clob_feed.run(), name="polymarket-clob"),
                     asyncio.create_task(binance_feed.run(), name="binance-spot"),
+                    *[asyncio.create_task(feed.run(), name=name) for name, feed in optional_feeds],
                     asyncio.create_task(_live_sampler(), name="live-state-sampler"),
                     asyncio.create_task(
                         self._telemetry_loop(
@@ -614,7 +717,7 @@ class RecorderOrchestrator:
                             db=db,
                             writer=writer,
                             alerts=alerts,
-                            feeds=[clob_feed, binance_feed],
+                            feeds=monitored_feeds,
                         ),
                         name="telemetry-loop",
                     ),
@@ -639,7 +742,7 @@ class RecorderOrchestrator:
                 # Final heartbeat snapshot before cancelling tasks
                 try:
                     ts_ns, _ = now_ns()
-                    for feed in (clob_feed, binance_feed):
+                    for feed in monitored_feeds:
                         st = feed.stats
                         await db.upsert_feed_heartbeat(
                             feed=st.feed,

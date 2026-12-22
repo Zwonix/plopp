@@ -177,4 +177,123 @@ SCHEMAS: dict[str, pa.Schema] = {
             pa.field("details", pa.string(), nullable=False),
         ]
     ),
+    "coinbase_book_snapshots": pa.schema(
+        [
+            pa.field("recv_ts_ns", pa.int64(), nullable=False),
+            pa.field("monotonic_ns", pa.int64(), nullable=False),
+            pa.field("exchange_ts_ms", pa.int64(), nullable=True),
+            pa.field("local_seq", pa.int64(), nullable=False),
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("source_kind", pa.string(), nullable=False),
+            pa.field("bids", LEVEL_LIST, nullable=False),
+            pa.field("asks", LEVEL_LIST, nullable=False),
+            pa.field("best_bid", pa.float64(), nullable=True),
+            pa.field("best_ask", pa.float64(), nullable=True),
+            pa.field("mid_price", pa.float64(), nullable=True),
+            pa.field("spread", pa.float64(), nullable=True),
+        ]
+    ),
+    "coinbase_trades": pa.schema(
+        [
+            pa.field("recv_ts_ns", pa.int64(), nullable=False),
+            pa.field("monotonic_ns", pa.int64(), nullable=False),
+            pa.field("exchange_ts_ms", pa.int64(), nullable=True),
+            pa.field("local_seq", pa.int64(), nullable=False),
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("trade_id", pa.int64(), nullable=False),
+            pa.field("sequence", pa.int64(), nullable=True),
+            pa.field("side", pa.string(), nullable=False),
+            pa.field("price", pa.float64(), nullable=False),
+            pa.field("size", pa.float64(), nullable=False),
+        ]
+    ),
+    "kraken_book_snapshots": pa.schema(
+        [
+            pa.field("recv_ts_ns", pa.int64(), nullable=False),
+            pa.field("monotonic_ns", pa.int64(), nullable=False),
+            pa.field("exchange_ts_ms", pa.int64(), nullable=True),
+            pa.field("local_seq", pa.int64(), nullable=False),
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("source_kind", pa.string(), nullable=False),
+            pa.field("checksum", pa.int64(), nullable=True),
+            pa.field("bids", LEVEL_LIST, nullable=False),
+            pa.field("asks", LEVEL_LIST, nullable=False),
+            pa.field("best_bid", pa.float64(), nullable=True),
+            pa.field("best_ask", pa.float64(), nullable=True),
+            pa.field("mid_price", pa.float64(), nullable=True),
+            pa.field("spread", pa.float64(), nullable=True),
+        ]
+    ),
+    "kraken_trades": pa.schema(
+        [
+            pa.field("recv_ts_ns", pa.int64(), nullable=False),
+            pa.field("monotonic_ns", pa.int64(), nullable=False),
+            pa.field("exchange_ts_ms", pa.int64(), nullable=True),
+            pa.field("local_seq", pa.int64(), nullable=False),
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("trade_id", pa.int64(), nullable=False),
+            pa.field("side", pa.string(), nullable=False),
+            pa.field("ord_type", pa.string(), nullable=True),
+            pa.field("price", pa.float64(), nullable=False),
+            pa.field("size", pa.float64(), nullable=False),
+        ]
+    ),
+    "oracle_ticks": pa.schema(
+        [
+            pa.field("recv_ts_ns", pa.int64(), nullable=False),
+            pa.field("monotonic_ns", pa.int64(), nullable=False),
+            pa.field("exchange_ts_ms", pa.int64(), nullable=True),
+            pa.field("local_seq", pa.int64(), nullable=False),
+            pa.field("asset", pa.string(), nullable=False),
+            pa.field("source", pa.string(), nullable=False),
+            pa.field("feed_kind", pa.string(), nullable=False),
+            pa.field("is_proxy", pa.bool_(), nullable=False),
+            pa.field("spot_price", pa.float64(), nullable=False),
+            pa.field("twap_60s", pa.float64(), nullable=False),
+            pa.field("cadence_ms", pa.float64(), nullable=True),
+        ]
+    ),
+    "deribit_options_chain": pa.schema(
+        [
+            pa.field("recv_ts_ns", pa.int64(), nullable=False),
+            pa.field("monotonic_ns", pa.int64(), nullable=False),
+            pa.field("exchange_ts_ms", pa.int64(), nullable=True),
+            pa.field("local_seq", pa.int64(), nullable=False),
+            pa.field("currency", pa.string(), nullable=False),
+            pa.field("instrument_name", pa.string(), nullable=False),
+            pa.field("expiry_ts_ms", pa.int64(), nullable=False),
+            pa.field("expiry_str", pa.string(), nullable=False),
+            pa.field("strike", pa.float64(), nullable=False),
+            pa.field("option_type", pa.string(), nullable=False),
+            pa.field("underlying_index", pa.string(), nullable=True),
+            pa.field("underlying_price", pa.float64(), nullable=True),
+            pa.field("mark_price", pa.float64(), nullable=True),
+            pa.field("mark_iv", pa.float64(), nullable=True),
+            pa.field("bid_price", pa.float64(), nullable=True),
+            pa.field("ask_price", pa.float64(), nullable=True),
+            pa.field("mid_price", pa.float64(), nullable=True),
+            pa.field("open_interest", pa.float64(), nullable=True),
+            pa.field("volume_usd", pa.float64(), nullable=True),
+            pa.field("interest_rate", pa.float64(), nullable=True),
+        ]
+    ),
+    "deribit_perp_context": pa.schema(
+        [
+            pa.field("recv_ts_ns", pa.int64(), nullable=False),
+            pa.field("monotonic_ns", pa.int64(), nullable=False),
+            pa.field("exchange_ts_ms", pa.int64(), nullable=True),
+            pa.field("local_seq", pa.int64(), nullable=False),
+            pa.field("currency", pa.string(), nullable=False),
+            pa.field("instrument_name", pa.string(), nullable=False),
+            pa.field("mark_price", pa.float64(), nullable=True),
+            pa.field("index_price", pa.float64(), nullable=True),
+            pa.field("best_bid_price", pa.float64(), nullable=True),
+            pa.field("best_ask_price", pa.float64(), nullable=True),
+            pa.field("open_interest", pa.float64(), nullable=True),
+            pa.field("funding_8h", pa.float64(), nullable=True),
+            pa.field("current_funding", pa.float64(), nullable=True),
+            pa.field("dvol", pa.float64(), nullable=True),
+            pa.field("dvol_ts_ms", pa.int64(), nullable=True),
+        ]
+    ),
 }
