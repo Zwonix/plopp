@@ -190,6 +190,7 @@ async def test_oracle_feed_rtds_ws_cadence_staleness_and_proxy_fallback(tmp_data
     await db.connect()
     writer = ParquetBatchWriter(tmp_data_dir / "raw", StorageConfig(batch_size=10, flush_interval_seconds=0.1))
     writer.start()
+    writer_closed = False
 
     try:
         cfg = OracleFeedConfig(
@@ -243,6 +244,8 @@ async def test_oracle_feed_rtds_ws_cadence_staleness_and_proxy_fallback(tmp_data
         assert btc_p["spot_price"] == pytest.approx(90550.0, abs=1e-6)
 
         # Verify Parquet files conform strictly to ORACLE_SCHEMAS["oracle_ticks"]
+        await writer.close()
+        writer_closed = True
         oracle_files = list((tmp_data_dir / "raw" / "source=oracle" / "table=oracle_ticks").rglob("*.parquet"))
         assert oracle_files
         df_oracle = pl.read_parquet([str(p) for p in oracle_files])
@@ -257,7 +260,8 @@ async def test_oracle_feed_rtds_ws_cadence_staleness_and_proxy_fallback(tmp_data
         assert "cadence_gap" in reasons
         assert "oracle_stale" in reasons
     finally:
-        await writer.close()
+        if not writer_closed:
+            await writer.close()
         await db.close()
         await runner.cleanup()
 
@@ -384,6 +388,7 @@ async def test_deribit_feed_public_endpoints_429_5xx_backoff_and_schemas(tmp_dat
     await db.connect()
     writer = ParquetBatchWriter(tmp_data_dir / "raw", StorageConfig(batch_size=50, flush_interval_seconds=0.1))
     writer.start()
+    writer_closed = False
 
     try:
         cfg = DeribitContextConfig(
@@ -406,6 +411,9 @@ async def test_deribit_feed_public_endpoints_429_5xx_backoff_and_schemas(tmp_dat
         assert ticker_calls >= 3
         assert dvol_calls == 4  # 1 BTC ok + 3 ETH attempts (max_retries=2 on 500)
 
+        await writer.close()
+        writer_closed = True
+
         chain_files = list((tmp_data_dir / "raw" / "source=deribit" / "table=deribit_options_chain").rglob("*.parquet"))
         perp_files = list((tmp_data_dir / "raw" / "source=deribit" / "table=deribit_perp_context").rglob("*.parquet"))
         assert chain_files and perp_files
@@ -419,7 +427,8 @@ async def test_deribit_feed_public_endpoints_429_5xx_backoff_and_schemas(tmp_dat
         assert btc_perp["dvol"] == pytest.approx(54.9)
         assert btc_perp["funding_8h"] == pytest.approx(0.0001)
     finally:
-        await writer.close()
+        if not writer_closed:
+            await writer.close()
         await db.close()
         await runner.cleanup()
 
@@ -823,6 +832,7 @@ async def test_oracle_frozen_timestamp_and_deribit_outage_gaps(tmp_data_dir: Pat
     await db.connect()
     writer = ParquetBatchWriter(tmp_data_dir / "raw", StorageConfig(batch_size=10, flush_interval_seconds=0.1))
     writer.start()
+    writer_closed = False
 
     try:
         async with aiohttp.ClientSession() as session:
@@ -880,5 +890,6 @@ async def test_oracle_frozen_timestamp_and_deribit_outage_gaps(tmp_data_dir: Pat
         assert ("oracle", "oracle_stale_timestamp") in rows
         assert ("deribit", "rest_poll_failed") in rows
     finally:
-        await writer.close()
+        if not writer_closed:
+            await writer.close()
         await db.close()

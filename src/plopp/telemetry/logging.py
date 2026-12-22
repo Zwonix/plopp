@@ -93,6 +93,15 @@ def _redact_secrets_processor(
     return {k: _redact_value(v, key=str(k)) for k, v in event_dict.items()}
 
 
+class _CurrentStderrHandler(logging.StreamHandler):  # type: ignore[type-arg]
+    """StreamHandler that always targets current `sys.stderr` (safe across CliRunner captures)."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self.stream is not sys.stderr:
+            self.stream = sys.stderr
+        super().emit(record)
+
+
 def configure_logging(level: str = "INFO", log_format: str = "console") -> None:
     """Configure stdlib + structlog structured logging."""
     level_name = level.strip().upper() if isinstance(level, str) else "INFO"
@@ -127,7 +136,7 @@ def configure_logging(level: str = "INFO", log_format: str = "console") -> None:
         foreign_pre_chain=shared_processors,
     )
 
-    handler = logging.StreamHandler(sys.stderr)
+    handler = _CurrentStderrHandler(sys.stderr)
     handler.setFormatter(formatter)
 
     root = logging.getLogger()
